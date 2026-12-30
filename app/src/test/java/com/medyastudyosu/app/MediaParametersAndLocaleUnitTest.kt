@@ -19,21 +19,28 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
 import java.util.Locale
+import java.util.concurrent.TimeoutException
 import java.util.zip.ZipFile
 
 class MediaParametersAndLocaleUnitTest {
@@ -423,5 +430,270 @@ class MediaParametersAndLocaleUnitTest {
             output = SavedOutput("out.webp", "image/webp", 250L, dummyFile, Uri.EMPTY, "Downloads/out.webp"),
         )
         assertEquals(75, saved.savingsPercent)
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase B: Stale cache cleanup, Downloads error propagation & preview cap
+    // -----------------------------------------------------------------------
+    @Test
+    fun storageHelper_cleanupStaleCache_deletesOnlyInputsAndOutputsOlderThan24h() {
+        val cacheDir = Files.createTempDirectory("ms_stale_cache").toFile()
+        try {
+            val nowMs = 1_750_000_000_000L
+            val dayMs = StorageHelper.STALE_CACHE_MAX_AGE_MS
+            val inputs = File(cacheDir, "inputs").apply { mkdirs() }
+            val outputs = File(cacheDir, "outputs").apply { mkdirs() }
+            val other = File(cacheDir, "other").apply { mkdirs() }
+
+            val oldInput = File(inputs, "old.mp4").apply {
+                writeText("old-in")
+                setLastModified(nowMs - dayMs - 1_000L)
+            }
+            val boundaryInput = File(inputs, "boundary.mp4").apply {
+                writeText("edge-in")
+                setLastModified(nowMs - dayMs)
+            }
+            val freshInput = File(inputs, "fresh.mp4").apply {
+                writeText("new-in")
+                setLastModified(nowMs - 60_000L)
+            }
+            val oldOutputDir = File(outputs, "pages_old").apply { mkdirs() }
+            File(oldOutputDir, "page_1.png").writeText("old-page")
+            oldOutputDir.setLastModified(nowMs - dayMs - 5_000L)
+            val freshOutput = File(outputs, "fresh.pdf").apply {
+                writeText("new-out")
+                setLastModified(nowMs - 5_000L)
+            }
+            val oldOther = File(other, "keep.dat").apply {
+                writeText("keep")
+                setLastModified(nowMs - dayMs - 10_000L)
+            }
+
+            val deletedCount = StorageHelper.cleanupStaleCache(cacheDir, maxAgeMs = dayMs, nowMs = nowMs)
+
+            assertEquals(2, deletedCount)
+            assertFalse(oldInput.exists())
+            assertFalse(oldOutputDir.exists())
+            assertTrue(boundaryInput.exists())
+            assertTrue(freshInput.exists())
+            assertTrue(freshOutput.exists())
+            assertTrue(oldOther.exists())
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun storageHelper_publishHelpers_deleteGhostRowOnFailureAndPropagateIOException() {
+        val dir = Files.createTempDirectory("ms_publish_unit").toFile()
+        try {
+            val localFile = File(dir, "sample.webp").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+
+            // 1. Null insert throws IOException and does not delete
+            val deleted = mutableListOf<String>()
+            val insertNullErr = runCatching {
+                StorageHelper.publishViaMediaStoreOps<String>(
+                    localFile = localFile,
+                    insertRow = { null },
+                    openOut = { ByteArrayOutputStream() },
+                    markReady = {},
+                    deleteRow = { deleted.add(it) },
+                )
+            }.exceptionOrNull()
+            assertTrue(insertNullErr is IOException)
+            assertTrue(deleted.isEmpty())
+
+            // 2. Null OutputStream deletes inserted ghost row and throws IOException
+            deleted.clear()
+            val nullStreamErr = runCatching {
+                StorageHelper.publishViaMediaStoreOps(
+                    localFile = localFile,
+                    insertRow = { "row://1" },
+                    openOut = { null },
+                    markReady = {},
+                    deleteRow = { deleted.add(it) },
+                )
+            }.exceptionOrNull()
+            assertTrue(nullStreamErr is IOException)
+            assertEquals(listOf("row://1"), deleted)
+
+            // 3. Stream write failure deletes ghost row and surfaces message
+            deleted.clear()
+            val writeErr = runCatching {
+                StorageHelper.publishViaMediaStoreOps(
+                    localFile = localFile,
+                    insertRow = { "row://2" },
+                    openOut = {
+                        object : ByteArrayOutputStream() {
+                            override fun write(b: ByteArray, off: Int, len: Int) {
+                                throw IOException("Disk dolu")
+                            }
+                        }
+                    },
+                    markReady = {},
+                    deleteRow = { deleted.add(it) },
+                )
+            }.exceptionOrNull()
+            assertTrue(writeErr is IOException)
+            assertEquals(listOf("row://2"), deleted)
+            assertEquals("Disk dolu", JobExecutionSupport.mapErrorToUserMessage(writeErr!!, "Görsel"))
+
+            // 4. markReady failure deletes ghost row and throws IOException
+            deleted.clear()
+            val markErr = runCatching {
+                StorageHelper.publishViaMediaStoreOps(
+                    localFile = localFile,
+                    insertRow = { "row://3" },
+                    openOut = { ByteArrayOutputStream() },
+                    markReady = { throw IllegalStateException("update failed") },
+                    deleteRow = { deleted.add(it) },
+                )
+            }.exceptionOrNull()
+            assertTrue(markErr is IOException)
+            assertEquals(listOf("row://3"), deleted)
+
+            // 5. Success copies exact bytes, marks ready, and never deletes
+            deleted.clear()
+            val written = ByteArrayOutputStream()
+            var marked = false
+            val okToken = StorageHelper.publishViaMediaStoreOps(
+                localFile = localFile,
+                insertRow = { "row://ok" },
+                openOut = { written },
+                markReady = { marked = true },
+                deleteRow = { deleted.add(it) },
+            )
+            assertEquals("row://ok", okToken)
+            assertTrue(marked)
+            assertTrue(deleted.isEmpty())
+            assertTrue(written.toByteArray().contentEquals(byteArrayOf(1, 2, 3, 4)))
+
+            // 6. Legacy copy fails explicitly when source is missing or target parent is not a directory
+            val missingErr = runCatching {
+                StorageHelper.publishViaLegacyDir(File(dir, "missing.webp"), dir, "missing.webp")
+            }.exceptionOrNull()
+            assertTrue(missingErr is IOException)
+
+            val notADir = File(dir, "blocker").apply { writeText("x") }
+            val mkdirErr = runCatching {
+                StorageHelper.publishViaLegacyDir(localFile, notADir, "sample.webp")
+            }.exceptionOrNull()
+            assertTrue(mkdirErr is IOException)
+
+            val copied = StorageHelper.publishViaLegacyDir(localFile, dir, "sample.webp")
+            assertTrue(copied.isFile && copied.readBytes().contentEquals(byteArrayOf(1, 2, 3, 4)))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun beforeAfterPreviewSampling_caps4kAnd12MpPhotosAt1080MaxDim() {
+        assertEquals(1, ImageEngine.computeInSampleSize(1080, 720, maxDim = 1080))
+        val s12Mp = ImageEngine.computeInSampleSize(4000, 3000, maxDim = 1080)
+        assertEquals(4, s12Mp)
+        assertTrue(4000 / s12Mp <= 1080 && 3000 / s12Mp <= 1080)
+        val s4k = ImageEngine.computeInSampleSize(3840, 2160, maxDim = 1080)
+        assertEquals(4, s4k)
+        assertTrue(3840 / s4k <= 1080 && 2160 / s4k <= 1080)
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase C: Timeout vs cancel classification & chunked audio streaming
+    // -----------------------------------------------------------------------
+    @Test
+    fun timeoutVsUserCancel_classificationsAndMessagesAreDistinct() = runBlocking {
+        val userCancel = CancellationException("Kullanıcı iptal etti")
+        assertTrue(JobExecutionSupport.isCancellation(userCancel))
+        assertEquals("İşlem iptal edildi.", JobExecutionSupport.mapErrorToUserMessage(userCancel, "Video"))
+
+        var caughtTimeoutCancel: TimeoutCancellationException? = null
+        try {
+            withTimeout(1L) { delay(500L) }
+        } catch (te: TimeoutCancellationException) {
+            caughtTimeoutCancel = te
+        }
+        assertNotNull(caughtTimeoutCancel)
+        assertFalse(JobExecutionSupport.isCancellation(caughtTimeoutCancel!!))
+        assertTrue(JobExecutionSupport.mapErrorToUserMessage(caughtTimeoutCancel, "Video").contains("zaman aşımı", ignoreCase = true))
+
+        val timeoutEx = TimeoutException("Dönüştürme zaman aşımına uğradı (300 sn).")
+        assertFalse(JobExecutionSupport.isCancellation(timeoutEx))
+        assertEquals("Dönüştürme zaman aşımına uğradı (300 sn).", JobExecutionSupport.mapErrorToUserMessage(timeoutEx, "Ses"))
+    }
+
+    @Test
+    fun audioStreamingHelpers_chunkedDownmixWavAndMp3StreamWithoutFullByteArray() {
+        val dir = Files.createTempDirectory("ms_audio_stream").toFile()
+        try {
+            val sr = 44100
+            val frames = 4410 // 0.1s stereo PCM16LE
+            val stereo = ByteArray(frames * 4)
+            val bb = ByteBuffer.wrap(stereo).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until frames) {
+                val l = (kotlin.math.sin(2.0 * Math.PI * 440.0 * i / sr) * 16000).toInt().toShort()
+                val r = (kotlin.math.sin(2.0 * Math.PI * 880.0 * i / sr) * 8000).toInt().toShort()
+                bb.putShort(l).putShort(r)
+            }
+
+            // Stream through deliberately odd 3-byte chunks so frame boundaries split across reads
+            val oddChunkStream = object : InputStream() {
+                private var pos = 0
+                override fun read(): Int = if (pos < stereo.size) stereo[pos++].toInt() and 0xFF else -1
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (pos >= stereo.size) return -1
+                    val count = minOf(3, len, stereo.size - pos)
+                    System.arraycopy(stereo, pos, b, off, count)
+                    pos += count
+                    return count
+                }
+            }
+            val monoStreamOut = ByteArrayOutputStream()
+            val monoWritten = AudioEngine.downmixPcm16Stream(oddChunkStream, monoStreamOut, channels = 2)
+            val expectedMono = AudioEngine.downmixToMono(stereo, channels = 2)
+            assertEquals(expectedMono.size.toLong(), monoWritten)
+            assertTrue(expectedMono.contentEquals(monoStreamOut.toByteArray()))
+
+            // Stream WAV output
+            val wavFile = File(dir, "streamed.wav")
+            ByteArrayInputStream(expectedMono).use { bis ->
+                AudioEngine.writeWavFromPcmStream(bis, expectedMono.size.toLong(), sr, 1, wavFile)
+            }
+            val wavBytes = wavFile.readBytes()
+            assertEquals(44 + expectedMono.size, wavBytes.size)
+            assertEquals("RIFF", String(wavBytes, 0, 4, Charsets.US_ASCII))
+            assertEquals("WAVE", String(wavBytes, 8, 4, Charsets.US_ASCII))
+
+            // Stream MP3 output with odd chunks
+            val mp3File = File(dir, "streamed.mp3")
+            val oddMonoStream = object : InputStream() {
+                private var pos = 0
+                override fun read(): Int = if (pos < expectedMono.size) expectedMono[pos++].toInt() and 0xFF else -1
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (pos >= expectedMono.size) return -1
+                    val count = minOf(137, len, expectedMono.size - pos)
+                    System.arraycopy(expectedMono, pos, b, off, count)
+                    pos += count
+                    return count
+                }
+            }
+            AudioEngine.encodePcmStreamToMp3File(oddMonoStream, expectedMono.size.toLong(), sr, 1, 128, mp3File)
+            assertTrue("Streamed MP3 output empty", mp3File.exists() && mp3File.length() > 400)
+
+            // Cancellation check aborts mid-stream cleanly
+            var calls = 0
+            val cancelWav = File(dir, "cancel.wav")
+            val cancelErr = runCatching {
+                ByteArrayInputStream(stereo).use { bis ->
+                    AudioEngine.writeWavFromPcmStream(bis, stereo.size.toLong(), sr, 2, cancelWav) {
+                        calls++
+                        if (calls >= 1) throw CancellationException("stopped")
+                    }
+                }
+            }.exceptionOrNull()
+            assertTrue(cancelErr is CancellationException)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

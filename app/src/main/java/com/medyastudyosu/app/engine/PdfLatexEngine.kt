@@ -255,34 +255,37 @@ object PdfLatexEngine {
         return result
     }
 
+    private fun renderOpenPage(renderer: PdfRenderer, pageIndex: Int, targetWidthPx: Int): Bitmap {
+        renderer.openPage(pageIndex.coerceIn(0, (renderer.pageCount - 1).coerceAtLeast(0))).use { pg ->
+            val scale = targetWidthPx.toFloat() / pg.width.coerceAtLeast(1)
+            val h = (pg.height * scale).roundToInt().coerceAtLeast(1)
+            val bmp = Bitmap.createBitmap(targetWidthPx, h, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(Color.WHITE)
+            pg.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            return bmp
+        }
+    }
+
     fun renderPageBitmap(pdfFile: File, pageIndex: Int, targetWidthPx: Int = 1100): Bitmap {
-        val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
-        pfd.use {
-            val renderer = PdfRenderer(it)
-            renderer.use { r ->
-                val page = r.openPage(pageIndex.coerceIn(0, (r.pageCount - 1).coerceAtLeast(0)))
-                page.use { pg ->
-                    val scale = targetWidthPx.toFloat() / pg.width.coerceAtLeast(1)
-                    val h = (pg.height * scale).roundToInt().coerceAtLeast(1)
-                    val bmp = Bitmap.createBitmap(targetWidthPx, h, Bitmap.Config.ARGB_8888)
-                    bmp.eraseColor(Color.WHITE)
-                    pg.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    return bmp
-                }
+        ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            PdfRenderer(pfd).use { r ->
+                return renderOpenPage(r, pageIndex, targetWidthPx)
             }
         }
     }
 
     fun renderAllPagesToPngBytes(pdfFile: File, widthPx: Int = 1280): List<ByteArray> {
         val out = mutableListOf<ByteArray>()
-        val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
-        pfd.use {
-            PdfRenderer(it).use { r ->
+        ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            PdfRenderer(pfd).use { r ->
                 for (i in 0 until r.pageCount) {
-                    val bmp = renderPageBitmap(pdfFile, i, widthPx)
+                    val bmp = renderOpenPage(r, i, widthPx)
                     val baos = ByteArrayOutputStream()
-                    bmp.compress(Bitmap.CompressFormat.PNG, 95, baos)
-                    bmp.recycle()
+                    try {
+                        bmp.compress(Bitmap.CompressFormat.PNG, 95, baos)
+                    } finally {
+                        bmp.recycle()
+                    }
                     out += baos.toByteArray()
                 }
             }
@@ -379,10 +382,15 @@ object PdfLatexEngine {
                                         cs.addRect(ov.xPt, yBot, ov.wPt, ov.hPt)
                                         cs.fill()
                                     }
+                                    val createdTemp = ov.bitmap == null
                                     val bmp = ov.bitmap ?: renderLatexBitmap(ov.content, textSizePx = 72f, colorInt = ov.colorInt)
                                     if (bmp != null) {
-                                        val pdImg = LosslessFactory.createFromImage(out, bmp)
-                                        cs.drawImage(pdImg, ov.xPt, yBot, ov.wPt, ov.hPt)
+                                        try {
+                                            val pdImg = LosslessFactory.createFromImage(out, bmp)
+                                            cs.drawImage(pdImg, ov.xPt, yBot, ov.wPt, ov.hPt)
+                                        } finally {
+                                            if (createdTemp) bmp.recycle()
+                                        }
                                     }
                                 }
                                 "signature" -> {
@@ -433,7 +441,6 @@ object PdfLatexEngine {
     }
 
     fun compileTexToPdf(source: String, dst: File, fontProvider: (String, Boolean) -> InputStream?): File {
-        val blocks = mutableListOf<DocBlock>()
         var title = "LaTeX Belgesi"
         Regex("\\\\title\\{([^}]*)\\}").find(source)?.let { title = it.groupValues[1].trim() }
         val bodyMatch = Regex("\\\\begin\\{document\\}(.*)\\\\end\\{document\\}", RegexOption.DOT_MATCHES_ALL).find(source)

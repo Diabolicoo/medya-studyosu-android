@@ -18,6 +18,10 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.nio.charset.Charset
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
@@ -311,8 +315,16 @@ object OfficeEngine {
             }
 
             "rtf" -> {
-                val raw = src.readText(Charsets.ISO_8859_1)
-                val text = decodeRtfText(raw)
+                val rawBytes = src.readBytes()
+                val head = String(rawBytes, 0, minOf(256, rawBytes.size), Charsets.US_ASCII)
+                val cpg = Regex("\\\\ansicpg(\\d+)").find(head)?.groupValues?.get(1)
+                val rtfCharset = when (cpg) {
+                    "65001" -> Charsets.UTF_8
+                    "1252" -> Charset.forName("windows-1252")
+                    else -> Charset.forName("windows-1254")
+                }
+                val raw = String(rawBytes, rtfCharset)
+                val text = decodeRtfText(raw, rtfCharset)
                 text.lines().map { it.trim() }.filter { it.isNotEmpty() }.forEach {
                     blocks += DocBlock.Paragraph(listOf(DocRun(it)))
                 }
@@ -384,30 +396,41 @@ object OfficeEngine {
         return DocModel(title, blocks)
     }
 
-    private fun decodeRtfText(raw: String): String {
+    private fun decodeRtfText(raw: String, rtfCharset: Charset = Charset.forName("windows-1254")): String {
         val sb = StringBuilder()
+        val hexBuf = ByteArrayOutputStream()
         var i = 0
         var skipDest = false
         val len = raw.length
+
+        fun flushHex() {
+            if (hexBuf.size() > 0) {
+                if (!skipDest) sb.append(String(hexBuf.toByteArray(), rtfCharset))
+                hexBuf.reset()
+            }
+        }
+
         while (i < len) {
             val ch = raw[i]
             when (ch) {
-                '{' -> { i++; if (i + 1 < len && raw[i] == '\\' && raw[i + 1] == '*') skipDest = true }
-                '}' -> { skipDest = false; i++ }
+                '{' -> { flushHex(); i++; if (i + 1 < len && raw[i] == '\\' && raw[i + 1] == '*') skipDest = true }
+                '}' -> { flushHex(); skipDest = false; i++ }
                 '\\' -> {
                     i++
                     if (i >= len) break
                     val next = raw[i]
                     if (next == '\'' && i + 2 < len) {
                         val hex = raw.substring(i + 1, i + 3).toIntOrNull(16)
-                        if (hex != null && !skipDest) {
-                            sb.append(String(byteArrayOf(hex.toByte()), charset("windows-1254")))
+                        if (hex != null) {
+                            if (!skipDest) hexBuf.write(hex)
                         }
                         i += 3
                     } else if (next == '\\' || next == '{' || next == '}') {
+                        flushHex()
                         if (!skipDest) sb.append(next)
                         i++
                     } else {
+                        flushHex()
                         val cmdStart = i
                         while (i < len && raw[i].isLetter()) i++
                         val cmd = raw.substring(cmdStart, i)
@@ -418,6 +441,7 @@ object OfficeEngine {
                         if (i < len && raw[i] == ' ') i++
                         if (cmd in setOf("fonttbl", "colortbl", "stylesheet", "info", "generator", "pict")) {
                             skipDest = true
+                            hexBuf.reset()
                         } else if (!skipDest) {
                             when (cmd) {
                                 "par", "line", "row" -> sb.append('\n')
@@ -433,13 +457,15 @@ object OfficeEngine {
                         }
                     }
                 }
-                '\r', '\n' -> i++
+                '\r', '\n' -> { flushHex(); i++ }
                 else -> {
+                    flushHex()
                     if (!skipDest) sb.append(ch)
                     i++
                 }
             }
         }
+        flushHex()
         return sb.toString()
     }
 
@@ -522,12 +548,14 @@ object OfficeEngine {
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
 </Relationships>"""
 
-        ZipOutputStream(FileOutputStream(dst)).use { zos ->
-            putZipText(zos, "[Content_Types].xml", ct)
-            putZipText(zos, "_rels/.rels", rels)
-            putZipText(zos, "word/_rels/document.xml.rels", docRels)
-            putZipText(zos, "word/document.xml", docXml)
-            putZipText(zos, "word/styles.xml", stylesXml)
+        writeAtomically(dst) { tmp ->
+            ZipOutputStream(FileOutputStream(tmp)).use { zos ->
+                putZipText(zos, "[Content_Types].xml", ct)
+                putZipText(zos, "_rels/.rels", rels)
+                putZipText(zos, "word/_rels/document.xml.rels", docRels)
+                putZipText(zos, "word/document.xml", docXml)
+                putZipText(zos, "word/styles.xml", stylesXml)
+            }
         }
     }
 
@@ -580,7 +608,9 @@ object OfficeEngine {
             }
         }
         sb.append("}")
-        dst.writeText(sb.toString(), Charsets.US_ASCII)
+        writeAtomically(dst) { tmp ->
+            tmp.writeText(sb.toString(), Charsets.US_ASCII)
+        }
     }
 
     fun writeOdt(model: DocModel, dst: File) {
@@ -607,16 +637,45 @@ object OfficeEngine {
         writeOdfZip(dst, "application/vnd.oasis.opendocument.text", content)
     }
 
-    private fun writeOdfZip(dst: File, mime: String, contentXml: String) {
+    private inline fun writeAtomically(dst: File, block: (File) -> Unit) {
+        val parent = dst.absoluteFile.parentFile?.apply { mkdirs() } ?: File(".")
+        val tmp = File(parent, ".${dst.name}.${System.nanoTime()}.tmp")
+        try {
+            block(tmp)
+            try {
+                Files.move(tmp.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tmp.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (t: Throwable) {
+            try { if (tmp.exists()) tmp.delete() } catch (_: Exception) {}
+            throw t
+        }
+    }
+
+    private fun writeOdfZip(
+        dst: File,
+        mime: String,
+        contentXml: String,
+        extraEntries: List<Pair<String, ByteArray>> = emptyList(),
+        extraManifestEntries: String = "",
+    ) {
         val manifest = """<?xml version="1.0" encoding="UTF-8"?>
 <manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">
 <manifest:file-entry manifest:full-path="/" manifest:media-type="$mime"/>
-<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
+<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>$extraManifestEntries
 </manifest:manifest>"""
-        ZipOutputStream(FileOutputStream(dst)).use { zos ->
-            putZipText(zos, "mimetype", mime)
-            putZipText(zos, "META-INF/manifest.xml", manifest)
-            putZipText(zos, "content.xml", contentXml)
+        writeAtomically(dst) { tmp ->
+            ZipOutputStream(FileOutputStream(tmp)).use { zos ->
+                putZipText(zos, "mimetype", mime)
+                putZipText(zos, "META-INF/manifest.xml", manifest)
+                putZipText(zos, "content.xml", contentXml)
+                extraEntries.forEach { (path, bytes) ->
+                    zos.putNextEntry(ZipEntry(path))
+                    zos.write(bytes)
+                    zos.closeEntry()
+                }
+            }
         }
     }
 
@@ -1009,9 +1068,19 @@ $ctOverrides
                         while (c != null) { walkShapes(c); c = c.nextSibling }
                     }
                     walkShapes(root)
+                    var slideImg: ByteArray? = null
+                    entries["ppt/slides/_rels/${key.substringAfterLast('/')}.rels"]?.let { relBytes ->
+                        val relRoot = parseXml(relBytes)
+                        val imgTarget = childElements(relRoot, "Relationship")
+                            .firstOrNull { it.getAttribute("Type").endsWith("/image") }
+                            ?.getAttribute("Target")
+                        if (!imgTarget.isNullOrBlank()) {
+                            slideImg = entries["ppt/media/" + imgTarget.substringAfterLast('/')]
+                        }
+                    }
                     val titleText = phTitle ?: largestText ?: texts.firstOrNull() ?: "Slayt ${idx + 1}"
                     val bullets = texts.filterNot { it == titleText }.filter { it.isNotBlank() }
-                    SlideModel(titleText, bullets, tables = tables)
+                    SlideModel(titleText, bullets, tables = tables, imagePngBytes = slideImg)
                 }
                 DeckModel(title, slides.ifEmpty { listOf(SlideModel(title, emptyList())) })
             }
@@ -1024,17 +1093,36 @@ $ctOverrides
                     ?: return DeckModel(title, listOf(SlideModel(title, emptyList())))
                 val slides = childElements(pres, "page").mapIndexed { idx, pg ->
                     val texts = mutableListOf<String>()
+                    val tables = mutableListOf<List<List<String>>>()
+                    var slideImg: ByteArray? = null
                     fun walk(n: Node) {
-                        if (n is Element && localName(n) == "p") {
-                            val t = allText(n).trim()
-                            if (t.isNotEmpty()) texts += t
-                            return
+                        if (n is Element) {
+                            when (localName(n)) {
+                                "table" -> {
+                                    val rows = childElements(n, "table-row").map { tr ->
+                                        childElements(tr, "table-cell").map { tc -> allText(tc).trim() }
+                                    }.filter { r -> r.any { it.isNotEmpty() } }
+                                    if (rows.isNotEmpty()) tables += rows
+                                    return
+                                }
+                                "image" -> {
+                                    val href = n.getAttributeNS("http://www.w3.org/1999/xlink", "href")
+                                        .ifEmpty { n.getAttribute("xlink:href") }
+                                    if (slideImg == null && href.isNotEmpty()) slideImg = entries[href]
+                                    return
+                                }
+                                "p" -> {
+                                    val t = allText(n).trim()
+                                    if (t.isNotEmpty()) texts += t
+                                    return
+                                }
+                            }
                         }
                         var c = n.firstChild
                         while (c != null) { walk(c); c = c.nextSibling }
                     }
                     walk(pg)
-                    SlideModel(texts.firstOrNull() ?: "Slayt ${idx + 1}", texts.drop(1))
+                    SlideModel(texts.firstOrNull() ?: "Slayt ${idx + 1}", texts.drop(1), tables = tables, imagePngBytes = slideImg)
                 }
                 DeckModel(title, slides.ifEmpty { listOf(SlideModel(title, emptyList())) })
             }
@@ -1049,8 +1137,36 @@ $ctOverrides
         }
     }
 
+    private fun expandSlidesForWrite(slides: List<SlideModel>): List<SlideModel> {
+        val out = mutableListOf<SlideModel>()
+        for (sl in slides) {
+            val chunks = mutableListOf<List<List<String>>>()
+            for (tbl in sl.tables) {
+                if (tbl.isEmpty()) continue
+                if (tbl.size <= 15) {
+                    chunks += tbl
+                } else {
+                    val hdr = tbl.first()
+                    chunks += tbl.take(15)
+                    tbl.drop(15).chunked(14).forEach { part ->
+                        chunks += listOf(hdr) + part
+                    }
+                }
+            }
+            if (chunks.isEmpty()) {
+                out += sl.copy(tables = emptyList())
+            } else {
+                out += sl.copy(tables = listOf(chunks.first()))
+                chunks.drop(1).forEach { extra ->
+                    out += SlideModel("${sl.title} (devam)", emptyList(), tables = listOf(extra))
+                }
+            }
+        }
+        return out
+    }
+
     fun writePptx(deck: DeckModel, dst: File) {
-        val slides = deck.slides.ifEmpty { listOf(SlideModel(deck.title, emptyList())) }
+        val slides = expandSlidesForWrite(deck.slides.ifEmpty { listOf(SlideModel(deck.title, emptyList())) })
         val sldIds = StringBuilder()
         val presRels = StringBuilder()
         val ctOverrides = StringBuilder()
@@ -1065,16 +1181,46 @@ $ctOverrides
 
             val spXml = StringBuilder()
             val sldRelSb = StringBuilder()
-            if (sl.imagePngBytes != null) {
+            val hasImg = sl.imagePngBytes != null
+            val hasTbl = sl.tables.isNotEmpty()
+            if (hasImg && sl.bullets.isEmpty() && !hasTbl) {
                 val mName = "image$n.png"
-                mediaFiles += "ppt/media/$mName" to sl.imagePngBytes
+                mediaFiles += "ppt/media/$mName" to sl.imagePngBytes!!
                 sldRelSb.append("""<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/$mName"/>""")
                 spXml.append("""<p:pic><p:nvPicPr><p:cNvPr id="2" name="Image $n"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="12192000" cy="6858000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>""")
             } else {
-                spXml.append("""<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="548640" y="365760"/><a:ext cx="11094720" cy="822960"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="2800" b="1"/><a:t>${xmlEsc(sl.title)}</a:t></a:r></a:p></p:txBody></p:sp>""")
+                var nextId = 2
+                spXml.append("""<p:sp><p:nvSpPr><p:cNvPr id="${nextId++}" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="548640" y="365760"/><a:ext cx="11094720" cy="731520"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="2800" b="1"/><a:t>${xmlEsc(sl.title)}</a:t></a:r></a:p></p:txBody></p:sp>""")
+                val topAreaH = if (hasTbl) 2194560 else 4800000
                 if (sl.bullets.isNotEmpty()) {
+                    val bodyW = if (hasImg) 5486400 else 10911840
                     val ps = sl.bullets.joinToString("") { """<a:p><a:r><a:rPr sz="1800"/><a:t>• ${xmlEsc(it)}</a:t></a:r></a:p>""" }
-                    spXml.append("""<p:sp><p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="640080" y="1371600"/><a:ext cx="10911840" cy="4800000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>$ps</p:txBody></p:sp>""")
+                    spXml.append("""<p:sp><p:nvSpPr><p:cNvPr id="${nextId++}" name="Body"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="640080" y="1280160"/><a:ext cx="$bodyW" cy="$topAreaH"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>$ps</p:txBody></p:sp>""")
+                }
+                if (hasImg) {
+                    val mName = "image$n.png"
+                    mediaFiles += "ppt/media/$mName" to sl.imagePngBytes!!
+                    sldRelSb.append("""<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/$mName"/>""")
+                    val imgX = if (sl.bullets.isNotEmpty()) 6309360 else 640080
+                    val imgW = if (sl.bullets.isNotEmpty()) 5242560 else 10911840
+                    spXml.append("""<p:pic><p:nvPicPr><p:cNvPr id="${nextId++}" name="Image $n"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="$imgX" y="1280160"/><a:ext cx="$imgW" cy="$topAreaH"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>""")
+                }
+                sl.tables.forEachIndexed { tIdx, tbl ->
+                    if (tbl.isEmpty()) return@forEachIndexed
+                    val cols = tbl.maxOf { it.size }.coerceAtLeast(1)
+                    val colW = 10911840 / cols
+                    val tblY = if (sl.bullets.isNotEmpty() || hasImg) 3657600 else 1280160
+                    val rowH = ((6583680 - tblY) / tbl.size.coerceAtLeast(1)).coerceIn(228600, 457200)
+                    val tblH = rowH * tbl.size
+                    val gridCols = "<a:gridCol w=\"$colW\"/>".repeat(cols)
+                    val rowsXml = tbl.mapIndexed { rIdx, row ->
+                        val bAttr = if (rIdx == 0) """ b="1"""" else ""
+                        val cellsXml = (0 until cols).joinToString("") { cIdx ->
+                            """<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="1400"$bAttr/><a:t>${xmlEsc(row.getOrElse(cIdx) { "" })}</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>"""
+                        }
+                        """<a:tr h="$rowH">$cellsXml</a:tr>"""
+                    }.joinToString("")
+                    spXml.append("""<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="${nextId++}" name="Table ${tIdx + 1}"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="640080" y="$tblY"/><a:ext cx="10911840" cy="$tblH"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="1" bandRow="1"/><a:tblGrid>$gridCols</a:tblGrid>$rowsXml</a:tbl></a:graphicData></a:graphic></p:graphicFrame>""")
                 }
             }
             val sXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -1103,33 +1249,65 @@ $ctOverrides
 $ctOverrides
 </Types>"""
 
-        ZipOutputStream(FileOutputStream(dst)).use { zos ->
-            putZipText(zos, "[Content_Types].xml", ct)
-            putZipText(zos, "_rels/.rels", rootRels)
-            putZipText(zos, "ppt/presentation.xml", presXml)
-            putZipText(zos, "ppt/_rels/presentation.xml.rels", pRels)
-            slideXmls.forEachIndexed { idx, (path, xml, relXml) ->
-                putZipText(zos, path, xml)
-                putZipText(zos, "ppt/slides/_rels/slide${idx + 1}.xml.rels", relXml)
-            }
-            mediaFiles.forEach { (mPath, bytes) ->
-                zos.putNextEntry(ZipEntry(mPath))
-                zos.write(bytes)
-                zos.closeEntry()
+        writeAtomically(dst) { tmp ->
+            ZipOutputStream(FileOutputStream(tmp)).use { zos ->
+                putZipText(zos, "[Content_Types].xml", ct)
+                putZipText(zos, "_rels/.rels", rootRels)
+                putZipText(zos, "ppt/presentation.xml", presXml)
+                putZipText(zos, "ppt/_rels/presentation.xml.rels", pRels)
+                slideXmls.forEachIndexed { idx, (path, xml, relXml) ->
+                    putZipText(zos, path, xml)
+                    putZipText(zos, "ppt/slides/_rels/slide${idx + 1}.xml.rels", relXml)
+                }
+                mediaFiles.forEach { (mPath, bytes) ->
+                    zos.putNextEntry(ZipEntry(mPath))
+                    zos.write(bytes)
+                    zos.closeEntry()
+                }
             }
         }
     }
 
     fun writeOdp(deck: DeckModel, dst: File) {
+        val slides = expandSlidesForWrite(deck.slides.ifEmpty { listOf(SlideModel(deck.title, emptyList())) })
         val pages = StringBuilder()
-        deck.slides.ifEmpty { listOf(SlideModel(deck.title, emptyList())) }.forEachIndexed { idx, sl ->
-            val bullets = sl.bullets.joinToString("") { """<text:p>• ${xmlEsc(it)}</text:p>""" }
-            pages.append("""<draw:page draw:name="Slayt${idx + 1}"><draw:frame svg:x="1.5cm" svg:y="1cm" svg:width="26cm" svg:height="2.5cm"><draw:text-box><text:p>${xmlEsc(sl.title)}</text:p></draw:text-box></draw:frame><draw:frame svg:x="1.5cm" svg:y="4cm" svg:width="26cm" svg:height="11cm"><draw:text-box>$bullets</draw:text-box></draw:frame></draw:page>""")
+        val extraEntries = mutableListOf<Pair<String, ByteArray>>()
+        val extraManifest = StringBuilder()
+        slides.forEachIndexed { idx, sl ->
+            val n = idx + 1
+            val hasImg = sl.imagePngBytes != null
+            pages.append("""<draw:page draw:name="Slayt$n"><draw:frame svg:x="1.5cm" svg:y="1cm" svg:width="26cm" svg:height="2.5cm"><draw:text-box><text:p>${xmlEsc(sl.title)}</text:p></draw:text-box></draw:frame>""")
+            if (sl.bullets.isNotEmpty()) {
+                val bw = if (hasImg) "12.5cm" else "26cm"
+                val bullets = sl.bullets.joinToString("") { """<text:p>• ${xmlEsc(it)}</text:p>""" }
+                pages.append("""<draw:frame svg:x="1.5cm" svg:y="4cm" svg:width="$bw" svg:height="6.5cm"><draw:text-box>$bullets</draw:text-box></draw:frame>""")
+            }
+            if (hasImg) {
+                val imgPath = "Pictures/image$n.png"
+                extraEntries += imgPath to sl.imagePngBytes!!
+                extraManifest.append("""<manifest:file-entry manifest:full-path="$imgPath" manifest:media-type="image/png"/>""")
+                val ix = if (sl.bullets.isNotEmpty()) "15cm" else "1.5cm"
+                val iw = if (sl.bullets.isNotEmpty()) "12.5cm" else "26cm"
+                pages.append("""<draw:frame svg:x="$ix" svg:y="4cm" svg:width="$iw" svg:height="6.5cm"><draw:image xlink:href="$imgPath" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/></draw:frame>""")
+            }
+            sl.tables.forEachIndexed { tIdx, tbl ->
+                if (tbl.isEmpty()) return@forEachIndexed
+                val cols = tbl.maxOf { it.size }.coerceAtLeast(1)
+                val ty = if (sl.bullets.isNotEmpty() || hasImg) "11cm" else "4cm"
+                val rowsXml = tbl.joinToString("") { row ->
+                    val cells = (0 until cols).joinToString("") { cIdx ->
+                        """<table:table-cell office:value-type="string"><text:p>${xmlEsc(row.getOrElse(cIdx) { "" })}</text:p></table:table-cell>"""
+                    }
+                    "<table:table-row>$cells</table:table-row>"
+                }
+                pages.append("""<draw:frame svg:x="1.5cm" svg:y="$ty" svg:width="26cm" svg:height="7cm"><table:table table:name="Tablo${n}_${tIdx + 1}"><table:table-column table:number-columns-repeated="$cols"/>$rowsXml</table:table></draw:frame>""")
+            }
+            pages.append("</draw:page>")
         }
         val xml = """<?xml version="1.0" encoding="UTF-8"?>
-<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" office:version="1.2">
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:xlink="http://www.w3.org/1999/xlink" office:version="1.2">
 <office:body><office:presentation>$pages</office:presentation></office:body></office:document-content>"""
-        writeOdfZip(dst, "application/vnd.oasis.opendocument.presentation", xml)
+        writeOdfZip(dst, "application/vnd.oasis.opendocument.presentation", xml, extraEntries, extraManifest.toString())
     }
 
     // -----------------------------------------------------------------------
@@ -1586,7 +1764,7 @@ $ctOverrides
         else sheets.joinToString(",\n", "{\n", "\n}") { "\"${esc(it.name)}\": ${sheetArr(it.rows)}" }
     }
 
-    private fun sheetsToXml(sheets: List<SheetModel>): String = buildString {
+    internal fun sheetsToXml(sheets: List<SheetModel>): String = buildString {
         append("<?xml version=\"1.0\" encoding=\"UTF-8\"?><workbook>")
         sheets.forEach { sh ->
             append("""<sheet name="${xmlEsc(sh.name)}">""")
@@ -1594,7 +1772,10 @@ $ctOverrides
             sh.rows.drop(1).forEach { r ->
                 append("<row>")
                 hdr.forEachIndexed { i, k ->
-                    val tag = k.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifEmpty { "col_$i" }
+                    var tag = k.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                    if (tag.isEmpty() || (!tag[0].isLetter() && tag[0] != '_')) {
+                        tag = "col_$tag"
+                    }
                     append("<$tag>${xmlEsc(r.getOrElse(i) { "" })}</$tag>")
                 }
                 append("</row>")

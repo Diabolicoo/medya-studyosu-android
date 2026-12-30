@@ -17,6 +17,7 @@ import com.medyastudyosu.app.engine.AudioEngine
 import com.medyastudyosu.app.engine.AudioOptions
 import com.medyastudyosu.app.engine.ImageEngine
 import com.medyastudyosu.app.engine.ImageOptions
+import com.medyastudyosu.app.engine.JobCancellationRegistry
 import com.medyastudyosu.app.engine.JobExecutionSupport
 import com.medyastudyosu.app.engine.OfficeEngine
 import com.medyastudyosu.app.engine.PdfLatexEngine
@@ -29,7 +30,9 @@ import com.medyastudyosu.app.engine.StorageHelper
 import com.medyastudyosu.app.engine.VideoEngine
 import com.medyastudyosu.app.engine.VideoOptions
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -44,7 +47,7 @@ enum class StudioTab(val label: String) {
     PDF_LATEX("PDF/TeX"),
 }
 
-enum class JobStatus { RUNNING, COMPLETED, FAILED }
+enum class JobStatus { RUNNING, COMPLETED, FAILED, CANCELLED }
 
 data class StudioJob(
     val id: String = UUID.randomUUID().toString().take(8),
@@ -68,6 +71,7 @@ data class StudioJob(
 
 class StudioViewModel(app: Application) : AndroidViewModel(app) {
     private val ctx get() = getApplication<Application>()
+    internal val cancellationRegistry = JobCancellationRegistry()
 
     var activeTab by mutableStateOf(StudioTab.IMAGE)
     val pendingFiles = mutableStateListOf<PickedFile>()
@@ -158,6 +162,45 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun cancelJob(jobId: String) {
+        cancellationRegistry.cancel(jobId)
+        updateJob(jobId) {
+            if (it.status == JobStatus.RUNNING) {
+                it.copy(status = JobStatus.CANCELLED, error = "İşlem iptal edildi.")
+            } else {
+                it
+            }
+        }
+    }
+
+    override fun onCleared() {
+        cancellationRegistry.cancelAll()
+        super.onCleared()
+    }
+
+    private fun launchRegisteredJob(jobId: String, block: suspend () -> Unit) {
+        val worker = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            try {
+                block()
+            } finally {
+                withContext(NonCancellable) {
+                    cancellationRegistry.unregister(jobId)
+                }
+            }
+        }
+        cancellationRegistry.register(jobId, worker)
+        worker.start()
+    }
+
+    private suspend fun markCancelledOrFailed(jobId: String, ex: Throwable, categoryLabel: String) {
+        val status = if (JobExecutionSupport.isCancellation(ex)) JobStatus.CANCELLED else JobStatus.FAILED
+        withContext(NonCancellable + Dispatchers.Main) {
+            updateJob(jobId) {
+                it.copy(status = status, error = JobExecutionSupport.mapErrorToUserMessage(ex, categoryLabel))
+            }
+        }
+    }
+
     private fun updateJob(id: String, transform: (StudioJob) -> StudioJob) {
         val idx = jobs.indexOfFirst { it.id == id }
         if (idx >= 0) jobs[idx] = transform(jobs[idx])
@@ -182,30 +225,44 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 originalSize = totalSz,
             )
             jobs.add(0, job)
-            viewModelScope.launch(Dispatchers.IO) {
+            launchRegisteredJob(job.id) {
+                val staged = mutableListOf<File>()
+                var outFile: File? = null
+                var completed = false
                 try {
-                    val staged = batch.map { StorageHelper.stageInput(ctx, it) }
+                    batch.forEach { staged += StorageHelper.stageInput(ctx, it) }
                     val out = if (imgFormat == "pdf") {
                         ImageEngine.imagesToPdf(ctx, staged, opts)
                     } else {
                         val slides = staged.mapIndexed { i, f ->
                             val bmp = ImageEngine.decodeOriented(f, opts)
                             val baos = java.io.ByteArrayOutputStream()
-                            bmp.compress(Bitmap.CompressFormat.PNG, 92, baos)
-                            bmp.recycle()
+                            try {
+                                bmp.compress(Bitmap.CompressFormat.PNG, 92, baos)
+                            } finally {
+                                bmp.recycle()
+                            }
                             com.medyastudyosu.app.engine.SlideModel("Slayt ${i + 1}", emptyList(), imagePngBytes = baos.toByteArray())
                         }
                         val dst = StorageHelper.newTempOutputFile(ctx, "gorseller_sunum", "pptx")
+                        outFile = dst
                         OfficeEngine.writePptx(com.medyastudyosu.app.engine.DeckModel("Görsellerden Sunum", slides), dst)
                         dst
                     }
+                    outFile = out
                     val saved = StorageHelper.publishToDownloads(ctx, out)
+                    completed = true
                     withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.COMPLETED, progress = 1f, output = saved) } }
                 } catch (ce: CancellationException) {
-                    withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.FAILED, error = JobExecutionSupport.mapErrorToUserMessage(ce, "Görsel")) } }
+                    markCancelledOrFailed(job.id, ce, "Görsel")
                     throw ce
                 } catch (ex: Exception) {
-                    withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.FAILED, error = JobExecutionSupport.mapErrorToUserMessage(ex, "Görsel")) } }
+                    markCancelledOrFailed(job.id, ex, "Görsel")
+                } finally {
+                    withContext(NonCancellable) {
+                        staged.forEach(JobExecutionSupport::cleanupPartialFile)
+                        if (!completed) JobExecutionSupport.cleanupPartialFile(outFile)
+                    }
                 }
             }
             return
@@ -219,18 +276,30 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 originalSize = pf.size,
             )
             jobs.add(0, job)
-            viewModelScope.launch(Dispatchers.IO) {
+            launchRegisteredJob(job.id) {
+                var staged: File? = null
+                var outFile: File? = null
+                var completed = false
                 try {
-                    val staged = StorageHelper.stageInput(ctx, pf)
+                    staged = StorageHelper.stageInput(ctx, pf)
                     withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(originalLocalFile = staged, progress = 0.25f) } }
                     val out = ImageEngine.processSingle(ctx, staged, pf.extension, opts)
+                    outFile = out
                     val saved = StorageHelper.publishToDownloads(ctx, out)
+                    completed = true
                     withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.COMPLETED, progress = 1f, output = saved) } }
                 } catch (ce: CancellationException) {
-                    withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.FAILED, error = JobExecutionSupport.mapErrorToUserMessage(ce, "Görsel")) } }
+                    markCancelledOrFailed(job.id, ce, "Görsel")
                     throw ce
                 } catch (ex: Exception) {
-                    withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.FAILED, error = JobExecutionSupport.mapErrorToUserMessage(ex, "Görsel")) } }
+                    markCancelledOrFailed(job.id, ex, "Görsel")
+                } finally {
+                    withContext(NonCancellable) {
+                        if (!completed) {
+                            JobExecutionSupport.cleanupPartialFile(outFile)
+                            JobExecutionSupport.cleanupPartialFile(staged)
+                        }
+                    }
                 }
             }
         }
@@ -254,21 +323,31 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 originalSize = pf.size,
             )
             jobs.add(0, job)
-            viewModelScope.launch(Dispatchers.IO) {
+            launchRegisteredJob(job.id) {
+                var staged: File? = null
+                var outFile: File? = null
+                var completed = false
                 try {
-                    val staged = StorageHelper.stageInput(ctx, pf)
+                    staged = StorageHelper.stageInput(ctx, pf)
                     val out = VideoEngine.process(ctx, staged, opts) { p ->
                         viewModelScope.launch(Dispatchers.Main) {
-                            updateJob(job.id) { it.copy(progress = p) }
+                            updateJob(job.id) { if (it.status == JobStatus.RUNNING) it.copy(progress = p) else it }
                         }
                     }
+                    outFile = out
                     val saved = StorageHelper.publishToDownloads(ctx, out)
+                    completed = true
                     withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.COMPLETED, progress = 1f, output = saved) } }
                 } catch (ce: CancellationException) {
-                    withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.FAILED, error = JobExecutionSupport.mapErrorToUserMessage(ce, "Video")) } }
+                    markCancelledOrFailed(job.id, ce, "Video")
                     throw ce
                 } catch (ex: Exception) {
-                    withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.FAILED, error = JobExecutionSupport.mapErrorToUserMessage(ex, "Video")) } }
+                    markCancelledOrFailed(job.id, ex, "Video")
+                } finally {
+                    withContext(NonCancellable) {
+                        JobExecutionSupport.cleanupPartialFile(staged)
+                        if (!completed) JobExecutionSupport.cleanupPartialFile(outFile)
+                    }
                 }
             }
         }
@@ -290,21 +369,31 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 originalSize = pf.size,
             )
             jobs.add(0, job)
-            viewModelScope.launch(Dispatchers.IO) {
+            launchRegisteredJob(job.id) {
+                var staged: File? = null
+                var outFile: File? = null
+                var completed = false
                 try {
-                    val staged = StorageHelper.stageInput(ctx, pf)
+                    staged = StorageHelper.stageInput(ctx, pf)
                     val out = AudioEngine.process(ctx, staged, opts) { p ->
                         viewModelScope.launch(Dispatchers.Main) {
-                            updateJob(job.id) { it.copy(progress = p) }
+                            updateJob(job.id) { if (it.status == JobStatus.RUNNING) it.copy(progress = p) else it }
                         }
                     }
+                    outFile = out
                     val saved = StorageHelper.publishToDownloads(ctx, out)
+                    completed = true
                     withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.COMPLETED, progress = 1f, output = saved) } }
                 } catch (ce: CancellationException) {
-                    withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.FAILED, error = JobExecutionSupport.mapErrorToUserMessage(ce, "Ses")) } }
+                    markCancelledOrFailed(job.id, ce, "Ses")
                     throw ce
                 } catch (ex: Exception) {
-                    withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.FAILED, error = JobExecutionSupport.mapErrorToUserMessage(ex, "Ses")) } }
+                    markCancelledOrFailed(job.id, ex, "Ses")
+                } finally {
+                    withContext(NonCancellable) {
+                        JobExecutionSupport.cleanupPartialFile(staged)
+                        if (!completed) JobExecutionSupport.cleanupPartialFile(outFile)
+                    }
                 }
             }
         }
@@ -322,29 +411,47 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 originalSize = batch.sumOf { it.size },
             )
             jobs.add(0, job)
-            viewModelScope.launch(Dispatchers.IO) {
+            launchRegisteredJob(job.id) {
+                val stagedFiles = mutableListOf<File>()
+                val tempMergedInputs = mutableListOf<File>()
+                var outFile: File? = null
+                var completed = false
                 try {
                     val pdfFiles = batch.map { pf ->
                         val staged = StorageHelper.stageInput(ctx, pf)
+                        stagedFiles += staged
                         when {
                             pf.extension == "pdf" -> staged
-                            pf.extension in setOf("jpg", "jpeg", "png", "webp", "bmp") ->
-                                ImageEngine.processSingle(ctx, staged, pf.extension, ImageOptions(format = "pdf"))
+                            pf.extension in setOf("jpg", "jpeg", "png", "webp", "bmp") -> {
+                                val converted = ImageEngine.processSingle(ctx, staged, pf.extension, ImageOptions(format = "pdf"))
+                                tempMergedInputs += converted
+                                converted
+                            }
                             else -> {
                                 val tmpPdf = StorageHelper.newTempOutputFile(ctx, pf.name.substringBeforeLast('.'), "pdf")
-                                OfficeEngine.convert(staged, tmpPdf, "pdf", fontProv)
+                                val converted = OfficeEngine.convert(staged, tmpPdf, "pdf", fontProv)
+                                tempMergedInputs += converted
+                                converted
                             }
                         }
                     }
                     val dst = StorageHelper.newTempOutputFile(ctx, "birlestirilmis", "pdf")
+                    outFile = dst
                     PdfLatexEngine.mergePdfs(pdfFiles, dst)
                     val saved = StorageHelper.publishToDownloads(ctx, dst)
+                    completed = true
                     withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.COMPLETED, progress = 1f, output = saved) } }
                 } catch (ce: CancellationException) {
-                    withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.FAILED, error = JobExecutionSupport.mapErrorToUserMessage(ce, "Birleştirme")) } }
+                    markCancelledOrFailed(job.id, ce, "Birleştirme")
                     throw ce
                 } catch (ex: Exception) {
-                    withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.FAILED, error = JobExecutionSupport.mapErrorToUserMessage(ex, "Birleştirme")) } }
+                    markCancelledOrFailed(job.id, ex, "Birleştirme")
+                } finally {
+                    withContext(NonCancellable) {
+                        stagedFiles.forEach(JobExecutionSupport::cleanupPartialFile)
+                        tempMergedInputs.forEach(JobExecutionSupport::cleanupPartialFile)
+                        if (!completed) JobExecutionSupport.cleanupPartialFile(outFile)
+                    }
                 }
             }
             return
@@ -358,49 +465,80 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 originalSize = pf.size,
             )
             jobs.add(0, job)
-            viewModelScope.launch(Dispatchers.IO) {
+            launchRegisteredJob(job.id) {
+                var staged: File? = null
+                var tempPdf: File? = null
+                var pagesDir: File? = null
+                var outFile: File? = null
+                var completed = false
                 try {
-                    val staged = StorageHelper.stageInput(ctx, pf)
+                    staged = StorageHelper.stageInput(ctx, pf)
                     val stem = pf.name.substringBeforeLast('.')
                     val out = when (op) {
-                        "pdf_compress" -> PdfLatexEngine.compressPdf(staged, StorageHelper.newTempOutputFile(ctx, "${stem}_sikistirilmis", "pdf"), docPdfQuality.toInt())
-                        "pdf_split" -> PdfLatexEngine.splitPdf(staged, StorageHelper.newTempOutputFile(ctx, "${stem}_ayrilmis", "pdf"), docRange)
+                        "pdf_compress" -> {
+                            val dst = StorageHelper.newTempOutputFile(ctx, "${stem}_sikistirilmis", "pdf").also { outFile = it }
+                            PdfLatexEngine.compressPdf(staged, dst, docPdfQuality.toInt())
+                        }
+                        "pdf_split" -> {
+                            val dst = StorageHelper.newTempOutputFile(ctx, "${stem}_ayrilmis", "pdf").also { outFile = it }
+                            PdfLatexEngine.splitPdf(staged, dst, docRange)
+                        }
                         "pdf_protect" -> {
                             require(docPassword.isNotEmpty()) { "Lütfen şifre girin." }
-                            PdfLatexEngine.protectPdf(staged, StorageHelper.newTempOutputFile(ctx, "${stem}_sifreli", "pdf"), docPassword)
+                            val dst = StorageHelper.newTempOutputFile(ctx, "${stem}_sifreli", "pdf").also { outFile = it }
+                            PdfLatexEngine.protectPdf(staged, dst, docPassword)
                         }
-                        "pdf_unlock" -> PdfLatexEngine.unlockPdf(staged, StorageHelper.newTempOutputFile(ctx, "${stem}_sifresiz", "pdf"), docPassword)
-                        "pdf_stamp" -> PdfLatexEngine.stampPdf(staged, StorageHelper.newTempOutputFile(ctx, "${stem}_damgali", "pdf"), docAddNumbers, docWatermark, fontProv)
+                        "pdf_unlock" -> {
+                            val dst = StorageHelper.newTempOutputFile(ctx, "${stem}_sifresiz", "pdf").also { outFile = it }
+                            PdfLatexEngine.unlockPdf(staged, dst, docPassword)
+                        }
+                        "pdf_stamp" -> {
+                            val dst = StorageHelper.newTempOutputFile(ctx, "${stem}_damgali", "pdf").also { outFile = it }
+                            PdfLatexEngine.stampPdf(staged, dst, docAddNumbers, docWatermark, fontProv)
+                        }
                         "png", "jpg" -> {
-                            val pdfFile = if (pf.extension == "pdf") staged else OfficeEngine.convert(staged, StorageHelper.newTempOutputFile(ctx, stem, "pdf"), "pdf", fontProv)
+                            val pdfFile = if (pf.extension == "pdf") staged else {
+                                OfficeEngine.convert(staged, StorageHelper.newTempOutputFile(ctx, stem, "pdf"), "pdf", fontProv).also { tempPdf = it }
+                            }
                             val imgs = PdfLatexEngine.renderAllPagesToPngBytes(pdfFile, 1280)
                             if (imgs.size == 1) {
-                                val f = StorageHelper.newTempOutputFile(ctx, stem, op)
+                                val f = StorageHelper.newTempOutputFile(ctx, stem, op).also { outFile = it }
                                 f.writeBytes(imgs.first())
                                 f
                             } else {
                                 val dir = File(ctx.cacheDir, "pages_${job.id}").apply { mkdirs() }
+                                pagesDir = dir
                                 val imgFiles = imgs.mapIndexed { i, b -> File(dir, "sayfa_${i + 1}.png").apply { writeBytes(b) } }
-                                val zip = StorageHelper.createZip(ctx, imgFiles, "${stem}_sayfalar")
-                                dir.deleteRecursively()
-                                zip
+                                StorageHelper.createZip(ctx, imgFiles, "${stem}_sayfalar").also { outFile = it }
                             }
                         }
-                        else -> OfficeEngine.convert(
-                            src = staged,
-                            dst = StorageHelper.newTempOutputFile(ctx, stem, op),
-                            targetFormat = op,
-                            fontProvider = fontProv,
-                            pdfPageRenderer = { f -> PdfLatexEngine.renderAllPagesToPngBytes(f, 1280) },
-                        )
+                        else -> {
+                            val dst = StorageHelper.newTempOutputFile(ctx, stem, op).also { outFile = it }
+                            OfficeEngine.convert(
+                                src = staged,
+                                dst = dst,
+                                targetFormat = op,
+                                fontProvider = fontProv,
+                                pdfPageRenderer = { f -> PdfLatexEngine.renderAllPagesToPngBytes(f, 1280) },
+                            )
+                        }
                     }
+                    outFile = out
                     val saved = StorageHelper.publishToDownloads(ctx, out)
+                    completed = true
                     withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.COMPLETED, progress = 1f, output = saved) } }
                 } catch (ce: CancellationException) {
-                    withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.FAILED, error = JobExecutionSupport.mapErrorToUserMessage(ce, "Belge")) } }
+                    markCancelledOrFailed(job.id, ce, "Belge")
                     throw ce
                 } catch (ex: Exception) {
-                    withContext(Dispatchers.Main) { updateJob(job.id) { it.copy(status = JobStatus.FAILED, error = JobExecutionSupport.mapErrorToUserMessage(ex, "Belge")) } }
+                    markCancelledOrFailed(job.id, ex, "Belge")
+                } finally {
+                    withContext(NonCancellable) {
+                        JobExecutionSupport.cleanupPartialFile(staged)
+                        JobExecutionSupport.cleanupPartialFile(tempPdf)
+                        if (!completed) JobExecutionSupport.cleanupPartialFile(outFile)
+                        try { pagesDir?.deleteRecursively() } catch (_: Exception) {}
+                    }
                 }
             }
         }
@@ -428,13 +566,16 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     // -----------------------------------------------------------------------
     fun openPdfForEditing(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
+            var staged: File? = null
             try {
                 val pf = StorageHelper.getFileInfo(ctx, uri)
-                val staged = StorageHelper.stageInput(ctx, pf)
+                staged = StorageHelper.stageInput(ctx, pf)
                 val meta = PdfLatexEngine.inspectPdf(staged)
                 val bmp = PdfLatexEngine.renderPageBitmap(staged, 0, 1080)
+                val openedFile = staged
+                staged = null
                 withContext(Dispatchers.Main) {
-                    activePdfFile = staged
+                    activePdfFile = openedFile
                     activePdfName = pf.name
                     pdfPagesMeta.clear()
                     pdfPagesMeta.addAll(meta)
@@ -448,6 +589,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                     statusMessage = "${pf.name} (${meta.size} sayfa) açıldı."
                 }
             } catch (ex: Exception) {
+                JobExecutionSupport.cleanupPartialFile(staged)
                 withContext(Dispatchers.Main) { statusMessage = "PDF açılamadı: ${ex.message}" }
             }
         }

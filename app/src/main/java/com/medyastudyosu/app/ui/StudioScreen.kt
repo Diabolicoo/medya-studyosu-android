@@ -4,8 +4,10 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
+import android.graphics.Matrix
 import android.graphics.Paint as AndroidPaint
 import android.graphics.Path as AndroidPath
+import androidx.exifinterface.media.ExifInterface
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -45,10 +47,14 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.medyastudyosu.app.engine.ImageEngine
 import com.medyastudyosu.app.engine.PdfLatexEngine
 import com.medyastudyosu.app.engine.PdfOverlay
 import com.medyastudyosu.app.engine.PdfSpan
 import com.medyastudyosu.app.engine.StorageHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.math.roundToInt
 
 @Composable
@@ -145,6 +151,7 @@ fun MedyaStudyosuApp(vm: StudioViewModel) {
                     onCompare = { compareJob = it },
                     onOpen = { job -> job.output?.let { StorageHelper.openFile(context, it.localFile, it.mimeType) } },
                     onShare = { job -> job.output?.let { StorageHelper.shareFile(context, it.localFile, it.mimeType) } },
+                    onCancel = { job -> vm.cancelJob(job.id) },
                 )
             }
         }
@@ -162,6 +169,7 @@ private fun ConverterWorkspaceScreen(
     onCompare: (StudioJob) -> Unit,
     onOpen: (StudioJob) -> Unit,
     onShare: (StudioJob) -> Unit,
+    onCancel: (StudioJob) -> Unit = {},
 ) {
     LazyColumn(
         modifier = Modifier
@@ -244,7 +252,7 @@ private fun ConverterWorkspaceScreen(
                 Text("İşlemler & Çıktılar (İndirilenler/MedyaStudyosu)", color = StudioText, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
             }
             items(vm.jobs, key = { it.id }) { job ->
-                JobCard(job, onCompare, onOpen, onShare)
+                JobCard(job, onCompare, onOpen, onShare, onCancel)
             }
         }
     }
@@ -407,6 +415,7 @@ private fun JobCard(
     onCompare: (StudioJob) -> Unit,
     onOpen: (StudioJob) -> Unit,
     onShare: (StudioJob) -> Unit,
+    onCancel: (StudioJob) -> Unit = {},
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = StudioCard),
@@ -420,6 +429,7 @@ private fun JobCard(
                     JobStatus.RUNNING -> "%${(job.progress * 100).toInt()}" to StudioAmber
                     JobStatus.COMPLETED -> (job.savingsPercent?.let { if (it > 0) "-%$it" else "Hazır" } ?: "Hazır") to StudioGreen
                     JobStatus.FAILED -> "Hata" to StudioRed
+                    JobStatus.CANCELLED -> "İptal" to StudioMuted
                 }
                 Text(badge.first, color = badge.second, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
             }
@@ -429,6 +439,7 @@ private fun JobCard(
                 color = when (job.status) {
                     JobStatus.COMPLETED -> StudioGreen
                     JobStatus.FAILED -> StudioRed
+                    JobStatus.CANCELLED -> StudioMuted
                     JobStatus.RUNNING -> StudioAccent
                 },
                 trackColor = StudioBorder,
@@ -438,7 +449,14 @@ private fun JobCard(
                 job.output?.let { append(" → ${StorageHelper.formatBytes(it.size)} · ${it.fileName}") }
             }
             Text(szText, color = StudioMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            job.error?.let { Text(it, color = StudioRed, fontSize = 11.sp) }
+            job.error?.let { Text(it, color = if (job.status == JobStatus.CANCELLED) StudioMuted else StudioRed, fontSize = 11.sp) }
+            if (job.status == JobStatus.RUNNING) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    OutlinedButton(onClick = { onCancel(job) }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp)) {
+                        Text("İptal", fontSize = 12.sp, color = StudioAmber)
+                    }
+                }
+            }
             if (job.status == JobStatus.COMPLETED) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (job.category == "image" && job.originalLocalFile != null && job.targetLabel in setOf("WEBP", "JPG", "PNG")) {
@@ -452,22 +470,93 @@ private fun JobCard(
     }
 }
 
+internal fun decodePreviewBitmap(file: File?, maxDim: Int = 1080): Bitmap? {
+    if (file == null || !file.isFile) return null
+    return try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val sample = ImageEngine.computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDim = maxDim)
+        val bmp = BitmapFactory.decodeFile(
+            file.absolutePath,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        ) ?: return null
+        val orientation = try {
+            ExifInterface(file.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        } catch (_: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        val matrix = Matrix().apply {
+            when (orientation) {
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> setScale(-1f, 1f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> setRotate(180f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                    setRotate(180f)
+                    postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    setRotate(90f)
+                    postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_ROTATE_90 -> setRotate(90f)
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    setRotate(-90f)
+                    postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_ROTATE_270 -> setRotate(270f)
+                else -> return bmp
+            }
+        }
+        val transformed = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+        if (transformed !== bmp) bmp.recycle()
+        transformed
+    } catch (_: Exception) {
+        null
+    }
+}
+
 @Composable
 private fun BeforeAfterDialog(job: StudioJob, onDismiss: () -> Unit) {
     var split by remember { mutableFloatStateOf(0.5f) }
-    val origBmp = remember(job.id) { job.originalLocalFile?.let { BitmapFactory.decodeFile(it.absolutePath) } }
-    val outBmp = remember(job.id) { job.output?.localFile?.let { BitmapFactory.decodeFile(it.absolutePath) } }
+    var origBmp by remember(job.id) { mutableStateOf<Bitmap?>(null) }
+    var outBmp by remember(job.id) { mutableStateOf<Bitmap?>(null) }
+    var isLoading by remember(job.id) { mutableStateOf(true) }
+
+    LaunchedEffect(job.id, job.originalLocalFile, job.output?.localFile) {
+        isLoading = true
+        val (decodedOrig, decodedOut) = withContext(Dispatchers.IO) {
+            decodePreviewBitmap(job.originalLocalFile, maxDim = 1080) to
+                decodePreviewBitmap(job.output?.localFile, maxDim = 1080)
+        }
+        origBmp = decodedOrig
+        outBmp = decodedOut
+        isLoading = false
+    }
+
+    // Clear Compose references on exit without recycle() so in-flight draw frames never crash.
+    DisposableEffect(job.id) {
+        onDispose {
+            origBmp = null
+            outBmp = null
+        }
+    }
+
+    val origImage = remember(origBmp) { origBmp?.asImageBitmap() }
+    val outImage = remember(outBmp) { outBmp?.asImageBitmap() }
 
     Dialog(onDismissRequest = onDismiss) {
         Card(colors = CardDefaults.cardColors(containerColor = StudioCard), shape = RoundedCornerShape(14.dp)) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Öncesi / Sonrası", color = StudioText, fontWeight = FontWeight.Bold)
-                if (origBmp != null && outBmp != null) {
+                if (origImage != null && outImage != null) {
                     Box(Modifier.fillMaxWidth().height(260.dp).background(Color.Black, RoundedCornerShape(8.dp)).clip(RoundedCornerShape(8.dp))) {
-                        Image(outBmp.asImageBitmap(), "Sonrası", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                        Image(outImage, "Sonrası", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                         Canvas(Modifier.fillMaxSize()) {
                             clipRect(right = size.width * split) {
-                                drawImage(origBmp.asImageBitmap(), dstSize = IntSize(size.width.toInt(), size.height.toInt()))
+                                drawImage(origImage, dstSize = IntSize(size.width.toInt(), size.height.toInt()))
                             }
                             drawLine(Color.White, Offset(size.width * split, 0f), Offset(size.width * split, size.height), strokeWidth = 4f)
                         }
@@ -476,6 +565,11 @@ private fun BeforeAfterDialog(job: StudioJob, onDismiss: () -> Unit) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("Orijinal: ${StorageHelper.formatBytes(job.originalSize)}", color = StudioMuted, fontSize = 11.sp)
                         Text("Yeni: ${StorageHelper.formatBytes(job.output?.size ?: 0)}", color = StudioGreen, fontSize = 11.sp)
+                    }
+                } else {
+                    Box(Modifier.fillMaxWidth().height(260.dp).background(Color.Black, RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) {
+                        if (isLoading) CircularProgressIndicator(color = StudioAccent)
+                        else Text("Önizleme yüklenemedi.", color = StudioMuted, fontSize = 12.sp)
                     }
                 }
                 Button(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) { Text("Kapat") }

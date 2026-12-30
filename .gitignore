@@ -9,3 +9,5 @@ keystore/
 *.apk
 *.aab
 .idea/
+graphify-out/*
+!graphify-out/GRAPH_REPORT.md

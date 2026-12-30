@@ -12,6 +12,8 @@ import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.OutputStream
 import java.util.Locale
 import java.util.UUID
 import java.util.zip.Deflater
@@ -65,10 +67,15 @@ object StorageHelper {
         val dir = File(context.cacheDir, "inputs").apply { mkdirs() }
         val safeExt = if (picked.extension.isNotEmpty()) ".${picked.extension}" else ""
         val dest = File(dir, "${picked.id}$safeExt")
-        context.contentResolver.openInputStream(picked.uri)?.use { inp ->
-            FileOutputStream(dest).use { out -> inp.copyTo(out) }
-        } ?: error("Dosya okunamadı: ${picked.name}")
-        return dest
+        try {
+            context.contentResolver.openInputStream(picked.uri)?.use { inp ->
+                FileOutputStream(dest).use { out -> inp.copyTo(out) }
+            } ?: error("Dosya okunamadı: ${picked.name}")
+            return dest
+        } catch (t: Throwable) {
+            JobExecutionSupport.cleanupPartialFile(dest)
+            throw t
+        }
     }
 
     fun newTempOutputFile(context: Context, stem: String, ext: String): File =
@@ -87,13 +94,88 @@ object StorageHelper {
         return candidate
     }
 
+    internal const val STALE_CACHE_MAX_AGE_MS: Long = 24L * 60L * 60L * 1000L
+
+    fun cleanupStaleCache(
+        cacheDir: File,
+        maxAgeMs: Long = STALE_CACHE_MAX_AGE_MS,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Int {
+        val cutoff = nowMs - maxAgeMs
+        var deleted = 0
+        for (subName in listOf("inputs", "outputs")) {
+            val dir = File(cacheDir, subName)
+            if (!dir.isDirectory) continue
+            dir.listFiles()?.forEach { entry ->
+                try {
+                    if (entry.lastModified() < cutoff) {
+                        val ok = if (entry.isDirectory) entry.deleteRecursively() else entry.delete()
+                        if (ok) deleted++
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return deleted
+    }
+
+    internal fun <T : Any> publishViaMediaStoreOps(
+        localFile: File,
+        insertRow: () -> T?,
+        openOut: (T) -> OutputStream?,
+        markReady: (T) -> Unit,
+        deleteRow: (T) -> Unit,
+    ): T {
+        if (!localFile.isFile) {
+            throw IOException("Kaydedilecek çıktı dosyası bulunamadı: ${localFile.name}")
+        }
+        val uri = try {
+            insertRow()
+        } catch (ex: Exception) {
+            throw IOException("İndirilenler kaydı oluşturulamadı: ${localFile.name}", ex)
+        } ?: throw IOException("İndirilenler klasörüne kayıt oluşturulamadı: ${localFile.name}")
+
+        try {
+            val out = openOut(uri)
+                ?: throw IOException("İndirilenler çıktı akışı açılamadı: ${localFile.name}")
+            out.use { outStream ->
+                FileInputStream(localFile).use { inp -> inp.copyTo(outStream) }
+            }
+            markReady(uri)
+            return uri
+        } catch (t: Throwable) {
+            try { deleteRow(uri) } catch (_: Exception) {}
+            if (t is IOException) throw t
+            throw IOException("İndirilenler klasörüne yazılamadı: ${localFile.name}", t)
+        }
+    }
+
+    internal fun publishViaLegacyDir(localFile: File, downloadsRoot: File, fileName: String): File {
+        if (!localFile.isFile) {
+            throw IOException("Kaydedilecek çıktı dosyası bulunamadı: ${localFile.name}")
+        }
+        val dl = File(downloadsRoot, "MedyaStudyosu")
+        if (!dl.isDirectory && !dl.mkdirs()) {
+            throw IOException("İndirilenler klasörü oluşturulamadı: ${dl.absolutePath}")
+        }
+        val dest = File(dl, fileName)
+        try {
+            localFile.copyTo(dest, overwrite = true)
+            return dest
+        } catch (ex: Exception) {
+            try { if (dest.exists()) dest.delete() } catch (_: Exception) {}
+            if (ex is IOException) throw ex
+            throw IOException("İndirilenler klasörüne kopyalanamadı: $fileName", ex)
+        }
+    }
+
     fun publishToDownloads(context: Context, localFile: File, desiredName: String? = null): SavedOutput {
         val fileName = sanitizeFileName(desiredName ?: localFile.name, keepExt = true)
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
         val mime = mimeForExt(ext)
         val size = localFile.length()
 
-        var publicUri: Uri? = null
+        val publicUri: Uri
         var displayPath = "İndirilenler/MedyaStudyosu/$fileName"
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -104,30 +186,26 @@ object StorageHelper {
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            if (uri != null) {
-                try {
-                    resolver.openOutputStream(uri)?.use { out ->
-                        FileInputStream(localFile).use { inp -> inp.copyTo(out) }
-                    }
-                    values.clear()
-                    values.put(MediaStore.Downloads.IS_PENDING, 0)
-                    resolver.update(uri, values, null, null)
-                    publicUri = uri
-                } catch (_: Exception) {
-                    try { resolver.delete(uri, null, null) } catch (_: Exception) {}
-                }
-            }
+            publicUri = publishViaMediaStoreOps(
+                localFile = localFile,
+                insertRow = { resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) },
+                openOut = { uri -> resolver.openOutputStream(uri) },
+                markReady = { uri ->
+                    val ready = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                    resolver.update(uri, ready, null, null)
+                },
+                deleteRow = { uri -> resolver.delete(uri, null, null) },
+            )
         } else {
-            try {
-                @Suppress("DEPRECATION")
-                val dl = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MedyaStudyosu")
-                dl.mkdirs()
-                val dest = File(dl, fileName)
-                localFile.copyTo(dest, overwrite = true)
-                publicUri = fileUri(context, localFile)
-                displayPath = dest.absolutePath
-            } catch (_: Exception) {}
+            @Suppress("DEPRECATION")
+            val downloadsRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val dest = publishViaLegacyDir(localFile, downloadsRoot, fileName)
+            publicUri = try {
+                fileUri(context, localFile)
+            } catch (ex: Exception) {
+                throw IOException("İndirilenler dosya URI'si oluşturulamadı: $fileName", ex)
+            }
+            displayPath = dest.absolutePath
         }
 
         return SavedOutput(

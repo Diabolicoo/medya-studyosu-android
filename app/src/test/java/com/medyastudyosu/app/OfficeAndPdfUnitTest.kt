@@ -22,6 +22,8 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.charset.Charset
+import java.util.Base64
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.math.PI
@@ -280,6 +282,104 @@ class OfficeAndPdfUnitTest {
                     assertTrue("Missing slide 7 Yasak cell", allText.contains("Yasak"))
                 }
             }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rtfAnsicpg65001And1252DecodeCleanly() {
+        val dir = createTempDir("ms_rtf_cpg")
+        try {
+            val utf8Rtf = File(dir, "utf8.rtf")
+            utf8Rtf.writeBytes("{\\rtf1\\ansi\\ansicpg65001\\deff0 Merhaba ğüşıöçĞÜŞİÖÇ ve \\'c3\\'a7\\par}".toByteArray(Charsets.UTF_8))
+            val utf8Text = OfficeEngine.readDocModel(utf8Rtf, "rtf").blocks
+                .filterIsInstance<DocBlock.Paragraph>()
+                .joinToString(" ") { it.runs.joinToString("") { r -> r.text } }
+            assertTrue("UTF-8 RTF decoding failed: $utf8Text", utf8Text.contains("Merhaba ğüşıöçĞÜŞİÖÇ ve ç"))
+
+            val cp1252 = Charset.forName("windows-1252")
+            val cp1252Rtf = File(dir, "cp1252.rtf")
+            cp1252Rtf.writeBytes("{\\rtf1\\ansi\\ansicpg1252\\uc1 “Türkçe \\u351?\\u287?\\u305?\\u304? öüçÖÜÇ — \\'80120”\\par}".toByteArray(cp1252))
+            val cp1252Text = OfficeEngine.readDocModel(cp1252Rtf, "rtf").blocks
+                .filterIsInstance<DocBlock.Paragraph>()
+                .joinToString(" ") { it.runs.joinToString("") { r -> r.text } }
+            assertTrue("windows-1252 RTF decoding failed: $cp1252Text", cp1252Text.contains("“Türkçe şğıİ öüçÖÜÇ — €120”"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun sheetsToXmlPrefixesNumericDashAndEmptyHeaders() {
+        val dir = createTempDir("ms_xml_hdr")
+        try {
+            val csv = File(dir, "in.csv")
+            val xml = File(dir, "out.xml")
+            csv.writeText("2025,-fark,\n100,-5,not\n", Charsets.UTF_8)
+            OfficeEngine.convert(csv, xml, "xml", testFonts())
+            val xmlBytes = xml.readBytes()
+            val xmlText = String(xmlBytes, Charsets.UTF_8)
+            OfficeEngine.parseXml(xmlBytes)
+            assertTrue("Numeric header missing col_ prefix: $xmlText", xmlText.contains("<col_2025>100</col_2025>"))
+            assertTrue("Dash header missing col_ prefix: $xmlText", xmlText.contains("<col_-fark>-5</col_-fark>"))
+            assertTrue("Empty header missing col_ prefix: $xmlText", xmlText.contains("<col_>not</col_>"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun writePptxAndWriteOdpPreserveTablesAndBulletsWithImage() {
+        val dir = createTempDir("ms_deck_combo")
+        try {
+            val pngBytes = Base64.getDecoder().decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+            )
+            val expectedTable = listOf(listOf("Giriş", "Çıkış"), listOf("D=1", "Q=1"))
+            val deck = DeckModel(
+                "TestSunum",
+                listOf(
+                    SlideModel(
+                        title = "Devre Özeti",
+                        bullets = listOf("Flip-flop gecikmesi: 2ns", "Kurulum süresi: 1ns"),
+                        tables = listOf(expectedTable),
+                        imagePngBytes = pngBytes,
+                    )
+                ),
+            )
+            val pptxFile = File(dir, "combo.pptx")
+            val odpFile = File(dir, "combo.odp")
+
+            OfficeEngine.writePptx(deck, pptxFile)
+            OfficeEngine.writeOdp(deck, odpFile)
+            // Atomic overwrite & no leftover temp files
+            OfficeEngine.writePptx(deck, pptxFile)
+            OfficeEngine.writeOdp(deck, odpFile)
+            val docFile = File(dir, "atomic.docx")
+            val rtfFile = File(dir, "atomic.rtf")
+            val docModel = DocModel("Atomik", listOf(DocBlock.Paragraph(listOf(DocRun("Tamam")))))
+            OfficeEngine.writeDocx(docModel, docFile)
+            OfficeEngine.writeRtf(docModel, rtfFile)
+            assertTrue("Leftover .tmp files found", dir.listFiles().orEmpty().none { it.name.endsWith(".tmp") })
+
+            val readPptx = OfficeEngine.readDeck(pptxFile, "pptx")
+            assertTrue("PPTX bullets missing", readPptx.slides.first().bullets.any { it.contains("Flip-flop gecikmesi: 2ns") })
+            assertTrue("PPTX second bullet missing", readPptx.slides.first().bullets.any { it.contains("Kurulum süresi: 1ns") })
+            assertEquals("PPTX table missing", listOf(expectedTable), readPptx.slides.first().tables)
+            assertTrue(
+                "PPTX media entry missing",
+                OfficeEngine.readZipEntries(pptxFile).any { it.key.startsWith("ppt/media/image") && it.value.contentEquals(pngBytes) }
+            )
+            assertTrue("PPTX readDeck imagePngBytes missing", readPptx.slides.first().imagePngBytes?.contentEquals(pngBytes) == true)
+
+            val odpEntries = OfficeEngine.readZipEntries(odpFile)
+            val odpXml = String(odpEntries["content.xml"]!!, Charsets.UTF_8)
+            assertTrue("ODP missing <table:table>", odpXml.contains("<table:table"))
+            val readOdp = OfficeEngine.readDeck(odpFile, "odp")
+            assertTrue("ODP bullets missing", readOdp.slides.first().bullets.any { it.contains("Flip-flop gecikmesi: 2ns") })
+            assertEquals("ODP table missing", listOf(expectedTable), readOdp.slides.first().tables)
+            assertTrue("ODP readDeck imagePngBytes missing", readOdp.slides.first().imagePngBytes?.contentEquals(pngBytes) == true)
         } finally {
             dir.deleteRecursively()
         }

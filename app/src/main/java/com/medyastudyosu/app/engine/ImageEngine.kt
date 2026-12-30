@@ -95,10 +95,9 @@ object ImageEngine {
         val safeQuality = clampQuality(opts.quality)
 
         val bitmap = decodeOriented(input, opts)
+        val stem = input.nameWithoutExtension
+        val outFile = StorageHelper.newTempOutputFile(context, stem, finalFmt)
         try {
-            val stem = input.nameWithoutExtension
-            val outFile = StorageHelper.newTempOutputFile(context, stem, finalFmt)
-
             when (finalFmt) {
                 "jpg" -> {
                     val bytes = if (opts.targetKb != null && opts.targetKb > 0) {
@@ -157,6 +156,9 @@ object ImageEngine {
                 }
             }
             return outFile
+        } catch (t: Throwable) {
+            JobExecutionSupport.cleanupPartialFile(outFile)
+            throw t
         } finally {
             bitmap.recycle()
         }
@@ -175,10 +177,13 @@ object ImageEngine {
                 bmp.recycle()
             }
             FileOutputStream(outFile).use { doc.writeTo(it) }
+            return outFile
+        } catch (t: Throwable) {
+            JobExecutionSupport.cleanupPartialFile(outFile)
+            throw t
         } finally {
             doc.close()
         }
-        return outFile
     }
 
     fun decodeOriented(file: File, opts: ImageOptions): Bitmap {
