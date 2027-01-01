@@ -29,7 +29,7 @@
 - **Güvenli iptal ve önbellek temizliği:** `JobCancellationRegistry` tüm toplu işlere bağlandı; kullanıcı iptali `JobStatus.FAILED` yerine `JobStatus.CANCELLED` olarak görünür ve kısmi çıktılarla staged giriş dosyaları `NonCancellable` `finally` içinde silinir. `MedyaApplication.onCreate`, `cacheDir/inputs` ve `cacheDir/outputs` altındaki 24 saatten eski dosyaları `Dispatchers.IO` üzerinde temizler.
 - **Güvenli Scoped Storage yazımı:** `StorageHelper.publishToDownloads` sessiz hata yutmaz; MediaStore `insert`/`openOutputStream`/`copyTo`/`update` hatalarında `IS_PENDING` hayalet satırını siler ve `IOException` yükseltir.
 - **UI dostu Öncesi/Sonrası önizleme & PDF optimizasyonu:** `BeforeAfterDialog` önizlemeleri `Dispatchers.IO` üzerinde `maxDim = 1080` örnekleme ve 8 yönlü `ExifInterface` düzeltmesiyle çözer, `DisposableEffect` çıkışında `recycle()` çağırmadan referansları temizler. `PdfLatexEngine.renderAllPagesToPngBytes` tek `ParcelFileDescriptor` + `PdfRenderer` örneğini tüm sayfalarda yeniden kullanır; `applyEdits` yalnızca yeni oluşturduğu geçici `Bitmap`'i geri dönüştürür.
-- **Office / XML / RTF sağlamlaştırma:** `writeDocx`, `writeRtf`, `writeOdfZip` (`odt`/`ods`/`odp`) ve `writePptx` kardeş `.tmp` dosyasına atomik yazım yapar. RTF okuyucu ilk 256 baytta `\ansicpg` (`65001` UTF-8, `1252` windows-1252, varsayılan `windows-1254`) kodlamasını algılar. `sheetsToXml` geçersiz/sayısal/boş başlıklara `col_` öneki ekler. `writePptx` ve `writeOdp` aynı slaytta madde + görsel + tabloyu korur ve 15 satır üstü tabloları devam slaytlarına böler.
+- **Office / XML / RTF sağlamlaştırma:** `writeDocx`, `writeRtf`, `writeOdfZip` (`odt`/`ods`/`odp`) ve `writePptx` kardeş `.tmp` dosyasına atomik yazım yapar. RTF okuyucu ilk 256 baytta `\ansicpg` (`65001` UTF-8, `1252` windows-1252, varsayılan `windows-1254`) kodlamasını algılar. `sheetsToXml` geçersiz/sayısal/boş başlıklara `col_` öneki ekler. `writePptx` ve `writeOdp` aynı slaytta madde + görsel + tabloyu korur ve 15 satır üstü tabloları devam slaytlarına böler. `readWorkbook`, sıfır bağımlılıkla `parseXml` (DTD/harici entity kapalı) ve saf Kotlin `JsonReader` (`LinkedHashMap`, `maxDepth = 64`) üzerinden yapılandırılmış XML/JSON tablolarını okur.
 
 ---
 
@@ -76,12 +76,12 @@ graphify-out/GRAPH_REPORT.md         # Depoda takip edilen hafif mimari özet
 
 | Paket | Toplam | Başarılı | Başarısız | Atlanan | Ortam |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Android JVM Unit** (`testDebugUnitTest`) | 24 | 24 | 0 | 0 | Host JVM (`MediaParametersAndLocaleUnitTest`: 16, `OfficeAndPdfUnitTest`: 8) |
+| **Android JVM Unit** (`testDebugUnitTest`) | 25 | 25 | 0 | 0 | Host JVM (`MediaParametersAndLocaleUnitTest`: 16, `OfficeAndPdfUnitTest`: 9) |
 | **Android Instrumented Smoke** (`connectedAndroidTest`) | 5 | 5 | 0 | 0 | Pixel 10a AVD (API 37) |
-| **Toplam** | **29** | **29** | **0** | **0** | Tüm testler yeşil |
+| **Toplam** | **30** | **30** | **0** | **0** | Tüm testler yeşil |
 
 ```powershell
-# JVM birim testleri (24 test)
+# JVM birim testleri (25 test)
 .\gradlew.bat testDebugUnitTest --rerun --console=plain
 
 # Debug APK ve androidTest derleme
@@ -93,4 +93,4 @@ graphify-out/GRAPH_REPORT.md         # Depoda takip edilen hafif mimari özet
 
 > **İmzalama Notu:** Release imzalama anahtarı (`keystore/`) ve `local.properties` güvenlik nedeniyle depoda yer almaz. Kendi release paketinizi imzalamak için `keystore/signing.properties` dosyasını oluşturabilir veya `MEDYA_STORE_FILE`, `MEDYA_STORE_PASSWORD`, `MEDYA_KEY_ALIAS`, `MEDYA_KEY_PASSWORD` ortam değişkenlerini tanımlayabilirsiniz.
 
-> **Bilinen Sınırlar:** Android 8–9 (`API 26–28`) cihazlardaki legacy `Environment.getExternalStoragePublicDirectory` dalı yalnızca JVM testinde doğrulandı; gerçek 5 dakikalık codec zaman aşımı tetiklemesi ve `OfficeEngine.readWorkbook` için gelişmiş XML/JSON ayrıştırması ileriki sürümlere bırakıldı.
+> **Bilinen Sınırlar:** Android 8–9 (`API 26–28`) cihazlardaki legacy `Environment.getExternalStoragePublicDirectory` dalı yalnızca JVM testinde doğrulandı; gerçek 5 dakikalık codec zaman aşımı tetiklemesi canlı simüle edilmedi.

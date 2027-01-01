@@ -384,4 +384,83 @@ class OfficeAndPdfUnitTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun readWorkbookParsesJsonAndXmlStructuresAndRoundTrips() {
+        val dir = createTempDir("ms_json_xml_wb")
+        try {
+            // 1. JSON object array: key union, missing key, null, number/boolean, escapes
+            val recordsJson = File(dir, "records.json")
+            recordsJson.writeText(
+                """[{"a":1,"b":"x \"kırık\"\nsatır\t\\yol","ok":true},{"a":2,"b":null,"c":"\u00e7\u015f"}]""",
+                Charsets.UTF_8,
+            )
+            val recSheet = OfficeEngine.readWorkbook(recordsJson, "json").single()
+            assertEquals(
+                listOf(
+                    listOf("a", "b", "ok", "c"),
+                    listOf("1", "x \"kırık\"\nsatır\t\\yol", "true", ""),
+                    listOf("2", "", "", "çş"),
+                ),
+                recSheet.rows,
+            )
+
+            // 2. JSON 2D array
+            val matrixJson = File(dir, "matrix.json")
+            matrixJson.writeText("""[["Kod","Değer"],["R1",42.5],["R2",null]]""", Charsets.UTF_8)
+            val matSheet = OfficeEngine.readWorkbook(matrixJson, "json").single()
+            assertEquals(
+                listOf(
+                    listOf("Kod", "Değer"),
+                    listOf("R1", "42.5"),
+                    listOf("R2", ""),
+                ),
+                matSheet.rows,
+            )
+
+            // 3. Multi-sheet round-trip against sheetsToJson & sheetsToXml via OfficeEngine.convert
+            val multi = listOf(
+                SheetModel("Sayfa1", listOf(listOf("Ad", "Not"), listOf("Ali", "satır1\nsatır2"), listOf("Veli", "a\tb"))),
+                SheetModel("Sayfa2", listOf(listOf("Şehir", "Tutar"), listOf("İstanbul", "1250"))),
+            )
+            val xlsx = File(dir, "multi.xlsx")
+            val jsonOut = File(dir, "multi.json")
+            val xmlOut = File(dir, "multi.xml")
+            OfficeEngine.writeXlsx(multi, xlsx)
+            OfficeEngine.convert(xlsx, jsonOut, "json", testFonts())
+            OfficeEngine.convert(xlsx, xmlOut, "xml", testFonts())
+
+            assertEquals(multi, OfficeEngine.readWorkbook(jsonOut, "json"))
+            val expectedXmlRoundTrip = listOf(
+                multi[0],
+                SheetModel("Sayfa2", listOf(listOf("_ehir", "Tutar"), listOf("İstanbul", "1250"))),
+            )
+            assertEquals(expectedXmlRoundTrip, OfficeEngine.readWorkbook(xmlOut, "xml"))
+
+            // 4. Flat XML <root><row>...</row></root> with sparse columns
+            val flatXml = File(dir, "flat.xml")
+            flatXml.writeText(
+                """<?xml version="1.0" encoding="UTF-8"?><root><row><kod>K1</kod><tutar>100</tutar></row><row><kod>K2</kod><not>ek</not></row></root>""",
+                Charsets.UTF_8,
+            )
+            assertEquals(
+                listOf(
+                    listOf("kod", "tutar", "not"),
+                    listOf("K1", "100", ""),
+                    listOf("K2", "", "ek"),
+                ),
+                OfficeEngine.readWorkbook(flatXml, "xml").single().rows,
+            )
+
+            // 5. Malformed, truncated, and overly deep JSON + malformed XML fail cleanly
+            val truncatedJson = File(dir, "truncated.json").apply { writeText("""[{"a": 1""", Charsets.UTF_8) }
+            val deepJson = File(dir, "deep.json").apply { writeText("[".repeat(80) + "]".repeat(80), Charsets.UTF_8) }
+            val badXml = File(dir, "bad.xml").apply { writeText("<root><row></root>", Charsets.UTF_8) }
+            assertTrue("Truncated JSON should fail", runCatching { OfficeEngine.readWorkbook(truncatedJson, "json") }.isFailure)
+            assertTrue("Overly deep JSON should fail", runCatching { OfficeEngine.readWorkbook(deepJson, "json") }.isFailure)
+            assertTrue("Malformed XML should fail", runCatching { OfficeEngine.readWorkbook(badXml, "xml") }.isFailure)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

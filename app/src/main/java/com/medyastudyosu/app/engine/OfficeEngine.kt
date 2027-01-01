@@ -178,11 +178,28 @@ object OfficeEngine {
     }
 
     internal fun parseXml(bytes: ByteArray): Element {
+        val clean = if (bytes.size >= 3 &&
+            bytes[0] == 0xEF.toByte() &&
+            bytes[1] == 0xBB.toByte() &&
+            bytes[2] == 0xBF.toByte()
+        ) {
+            bytes.copyOfRange(3, bytes.size)
+        } else {
+            bytes
+        }
         val dbf = DocumentBuilderFactory.newInstance().apply {
             isNamespaceAware = true
+            isExpandEntityReferences = false
+            try { isXIncludeAware = false } catch (_: Exception) {}
             try { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) } catch (_: Exception) {}
+            try { setFeature("http://xml.org/sax/features/external-general-entities", false) } catch (_: Exception) {}
+            try { setFeature("http://xml.org/sax/features/external-parameter-entities", false) } catch (_: Exception) {}
+            try { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) } catch (_: Exception) {}
         }
-        return dbf.newDocumentBuilder().parse(ByteArrayInputStream(bytes)).documentElement
+        val builder = dbf.newDocumentBuilder().apply {
+            setEntityResolver { _, _ -> org.xml.sax.InputSource(java.io.StringReader("")) }
+        }
+        return builder.parse(ByteArrayInputStream(clean)).documentElement
     }
 
     internal fun localName(node: Node): String = node.localName ?: node.nodeName.substringAfter(':')
@@ -783,12 +800,227 @@ object OfficeEngine {
                 listOf(SheetModel(src.nameWithoutExtension.take(31), rows))
             }
 
-            else -> {
-                // Simple JSON / XML fallback
-                val raw = src.readText(Charsets.UTF_8).removePrefix("\uFEFF").trim()
-                val rows = raw.lines().filter { it.isNotBlank() }.map { listOf(it.trim()) }
-                listOf(SheetModel(src.nameWithoutExtension.take(31), rows))
+            "xml" -> parseXmlWorkbook(src, src.nameWithoutExtension.take(31).ifEmpty { "Sayfa1" })
+
+            "json" -> parseJsonWorkbook(
+                src.readText(Charsets.UTF_8).removePrefix("\uFEFF"),
+                src.nameWithoutExtension.take(31).ifEmpty { "Sayfa1" },
+            )
+
+            else -> error("Desteklenmeyen tablo formatı: $ext")
+        }
+    }
+
+    private fun parseXmlWorkbook(src: File, defaultSheetName: String): List<SheetModel> {
+        val root = parseXml(src.readBytes())
+        val sheetEls = childElements(root, "sheet")
+        return if (localName(root) == "workbook" || sheetEls.isNotEmpty()) {
+            sheetEls.mapIndexed { idx, sh ->
+                val name = sh.getAttribute("name").ifEmpty { "Sayfa${idx + 1}" }
+                SheetModel(name, xmlRecordsToRows(childElements(sh)))
+            }.ifEmpty { listOf(SheetModel(defaultSheetName, emptyList())) }
+        } else {
+            listOf(SheetModel(defaultSheetName, xmlRecordsToRows(childElements(root))))
+        }
+    }
+
+    private fun xmlRecordsToRows(recordEls: List<Element>): List<List<String>> {
+        if (recordEls.isEmpty()) return emptyList()
+        val headers = LinkedHashSet<String>()
+        val records = recordEls.map { rec ->
+            val fields = LinkedHashMap<String, String>()
+            childElements(rec).forEach { el ->
+                val key = localName(el)
+                headers += key
+                fields[key] = allText(el)
             }
+            fields
+        }
+        if (headers.isEmpty()) return emptyList()
+        val hdrList = headers.toList()
+        return listOf(hdrList) + records.map { rec -> hdrList.map { rec[it] ?: "" } }
+    }
+
+    private fun parseJsonWorkbook(raw: String, defaultSheetName: String): List<SheetModel> {
+        val root = JsonReader(raw).parse()
+        return when (root) {
+            is List<*> -> listOf(SheetModel(defaultSheetName, jsonArrayToRows(root)))
+            is Map<*, *> -> {
+                if (root.isNotEmpty() && root.values.all { it is List<*> }) {
+                    root.entries.map { (k, v) ->
+                        SheetModel(k?.toString()?.take(31).orEmpty().ifEmpty { defaultSheetName }, jsonArrayToRows(v as List<*>))
+                    }
+                } else {
+                    listOf(SheetModel(defaultSheetName, jsonArrayToRows(listOf(root))))
+                }
+            }
+            else -> throw IllegalArgumentException("JSON kökü dizi veya nesne olmalıdır.")
+        }
+    }
+
+    private fun jsonArrayToRows(items: List<*>): List<List<String>> {
+        if (items.isEmpty()) return emptyList()
+        if (items.all { it is Map<*, *> }) {
+            val headers = LinkedHashSet<String>()
+            val maps = items.map { it as Map<*, *> }
+            maps.forEach { m -> m.keys.forEach { headers += it?.toString().orEmpty() } }
+            val hdrList = headers.toList()
+            return listOf(hdrList) + maps.map { m -> hdrList.map { k -> jsonCellString(m[k]) } }
+        }
+        if (items.all { it is List<*> }) {
+            return items.map { row -> (row as List<*>).map(::jsonCellString) }
+        }
+        return items.map { listOf(jsonCellString(it)) }
+    }
+
+    private fun jsonCellString(value: Any?): String = when (value) {
+        null -> ""
+        is String -> value
+        else -> value.toString()
+    }
+
+    private class JsonReader(private val s: String, private val maxDepth: Int = 64) {
+        private var pos = 0
+
+        fun parse(): Any? {
+            skipWs()
+            if (pos >= s.length) throw IllegalArgumentException("JSON içeriği boş.")
+            val value = readValue(depth = 0)
+            skipWs()
+            if (pos != s.length) throw IllegalArgumentException("JSON sonunda beklenmeyen karakter (konum $pos).")
+            return value
+        }
+
+        private fun skipWs() {
+            while (pos < s.length && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) pos++
+        }
+
+        private fun readValue(depth: Int): Any? {
+            if (depth > maxDepth) throw IllegalArgumentException("JSON iç içe geçme derinliği sınırını aştı ($maxDepth).")
+            skipWs()
+            if (pos >= s.length) throw IllegalArgumentException("Eksik JSON verisi (konum $pos).")
+            return when (s[pos]) {
+                '{' -> readObject(depth + 1)
+                '[' -> readArray(depth + 1)
+                '"' -> readString()
+                't' -> readLiteral("true", true)
+                'f' -> readLiteral("false", false)
+                'n' -> readLiteral("null", null)
+                '-', in '0'..'9' -> readNumber()
+                else -> throw IllegalArgumentException("Geçersiz JSON karakteri '${s[pos]}' (konum $pos).")
+            }
+        }
+
+        private fun readLiteral(lit: String, result: Any?): Any? {
+            if (!s.startsWith(lit, pos)) throw IllegalArgumentException("Geçersiz JSON sabiti (konum $pos).")
+            pos += lit.length
+            return result
+        }
+
+        private fun readObject(depth: Int): LinkedHashMap<String, Any?> {
+            pos++ // '{'
+            val map = LinkedHashMap<String, Any?>()
+            skipWs()
+            if (pos < s.length && s[pos] == '}') {
+                pos++
+                return map
+            }
+            while (true) {
+                skipWs()
+                if (pos >= s.length || s[pos] != '"') throw IllegalArgumentException("JSON nesnesinde anahtar dizgesi bekleniyordu (konum $pos).")
+                val key = readString()
+                skipWs()
+                if (pos >= s.length || s[pos] != ':') throw IllegalArgumentException("JSON nesnesinde ':' bekleniyordu (konum $pos).")
+                pos++
+                map[key] = readValue(depth)
+                skipWs()
+                if (pos >= s.length) throw IllegalArgumentException("Kapatılmamış JSON nesnesi (konum $pos).")
+                when (s[pos]) {
+                    ',' -> pos++
+                    '}' -> { pos++; return map }
+                    else -> throw IllegalArgumentException("JSON nesnesinde ',' veya '}' bekleniyordu (konum $pos).")
+                }
+            }
+        }
+
+        private fun readArray(depth: Int): ArrayList<Any?> {
+            pos++ // '['
+            val list = ArrayList<Any?>()
+            skipWs()
+            if (pos < s.length && s[pos] == ']') {
+                pos++
+                return list
+            }
+            while (true) {
+                list.add(readValue(depth))
+                skipWs()
+                if (pos >= s.length) throw IllegalArgumentException("Kapatılmamış JSON dizisi (konum $pos).")
+                when (s[pos]) {
+                    ',' -> pos++
+                    ']' -> { pos++; return list }
+                    else -> throw IllegalArgumentException("JSON dizisinde ',' veya ']' bekleniyordu (konum $pos).")
+                }
+            }
+        }
+
+        private fun readString(): String {
+            pos++ // '"'
+            val sb = StringBuilder()
+            while (pos < s.length) {
+                val ch = s[pos++]
+                when {
+                    ch == '"' -> return sb.toString()
+                    ch == '\\' -> {
+                        if (pos >= s.length) throw IllegalArgumentException("Eksik JSON kaçış dizisi (konum $pos).")
+                        when (val esc = s[pos++]) {
+                            '"', '\\', '/' -> sb.append(esc)
+                            'b' -> sb.append('\b')
+                            'f' -> sb.append('\u000C')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            'u' -> {
+                                if (pos + 4 > s.length) throw IllegalArgumentException("Eksik Unicode kaçışı (konum $pos).")
+                                val hex = s.substring(pos, pos + 4)
+                                val code = hex.toIntOrNull(16) ?: throw IllegalArgumentException("Geçersiz Unicode kaçışı '\\u$hex'.")
+                                sb.append(code.toChar())
+                                pos += 4
+                            }
+                            else -> throw IllegalArgumentException("Geçersiz JSON kaçışı '\\$esc' (konum ${pos - 1}).")
+                        }
+                    }
+                    ch.code < 0x20 -> throw IllegalArgumentException("JSON dizgesinde kaçışsız kontrol karakteri (konum ${pos - 1}).")
+                    else -> sb.append(ch)
+                }
+            }
+            throw IllegalArgumentException("Kapatılmamış JSON dizgesi.")
+        }
+
+        private fun readNumber(): String {
+            val start = pos
+            if (s[pos] == '-') pos++
+            if (pos >= s.length) throw IllegalArgumentException("Eksik JSON sayısı (konum $start).")
+            if (s[pos] == '0') {
+                pos++
+            } else if (s[pos] in '1'..'9') {
+                while (pos < s.length && s[pos] in '0'..'9') pos++
+            } else {
+                throw IllegalArgumentException("Geçersiz JSON sayısı (konum $start).")
+            }
+            if (pos < s.length && s[pos] == '.') {
+                pos++
+                val fracStart = pos
+                while (pos < s.length && s[pos] in '0'..'9') pos++
+                if (pos == fracStart) throw IllegalArgumentException("Geçersiz JSON ondalık sayısı (konum $start).")
+            }
+            if (pos < s.length && (s[pos] == 'e' || s[pos] == 'E')) {
+                pos++
+                if (pos < s.length && (s[pos] == '+' || s[pos] == '-')) pos++
+                val expStart = pos
+                while (pos < s.length && s[pos] in '0'..'9') pos++
+                if (pos == expStart) throw IllegalArgumentException("Geçersiz JSON üslü sayısı (konum $start).")
+            }
+            return s.substring(start, pos)
         }
     }
 
@@ -1752,7 +1984,12 @@ $ctOverrides
     }
 
     private fun sheetsToJson(sheets: List<SheetModel>): String {
-        fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+        fun esc(s: String) = s
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
         fun sheetArr(rows: List<List<String>>): String {
             if (rows.isEmpty()) return "[]"
             val hdr = rows.first()
